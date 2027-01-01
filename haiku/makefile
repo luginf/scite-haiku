@@ -12,10 +12,10 @@ LEXLIB := $(BIN)/liblexilla.so
 
 CXXFLAGS := -std=c++20 -O2 -Wall -Woverloaded-virtual -Wsuggest-override -DNDEBUG -DHAIKU -D__unix__ \
 	-include stdexcept -include system_error \
-	-I. -I$(TOP)/src -I$(TOP)/scintilla/include -I$(TOP)/scintilla/src -I$(TOP)/scintilla/haiku \
+	-I. -I/boot/system/develop/headers/private/shared -I$(TOP)/src -I$(TOP)/scintilla/include -I$(TOP)/scintilla/src -I$(TOP)/scintilla/haiku \
 	-I$(TOP)/lexilla/access -I$(TOP)/lexilla/include -I$(TOP)/lua/src
 CFLAGS := -O2 -w -DNDEBUG -DLUA_USE_POSIX -DLUA_USE_DLOPEN
-LDLIBS := -lbe -ltracker
+LDLIBS := -lbe -ltracker -lshared
 
 LEXSOURCES := $(wildcard $(TOP)/lexilla/lexlib/*.cxx) $(wildcard $(TOP)/lexilla/lexers/*.cxx) \
 	$(TOP)/lexilla/src/Lexilla.cxx

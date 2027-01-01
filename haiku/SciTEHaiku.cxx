@@ -48,6 +48,7 @@
 #include <MessageRunner.h>
 #include <Path.h>
 #include <PopUpMenu.h>
+#include <PrintJob.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <StringView.h>
@@ -60,6 +61,7 @@
 #include "ILoader.h"
 
 #include "ScintillaTypes.h"
+#include "ScintillaStructures.h"
 #include "ScintillaMessages.h"
 #include "ScintillaCall.h"
 
@@ -96,6 +98,7 @@
 #endif
 
 #include "Dialogs.h"
+#include "Toolbar.h"
 
 const GUI::gui_char appName[] = "SciTE";
 
@@ -256,6 +259,18 @@ private:
 	SciTEHaiku *app;
 };
 
+// A page being printed: BPrintJob records what Draw() paints.
+class PageView : public BView {
+public:
+	explicit PageView(BRect frame) : BView(frame, "page", B_FOLLOW_NONE, B_WILL_DRAW) {
+	}
+	void Draw(BRect) override {
+		if (paint)
+			paint();
+	}
+	std::function<void()> paint;
+};
+
 class MainWindow : public BWindow {
 public:
 	MainWindow(BRect frame, SciTEHaiku *app_);
@@ -286,6 +301,8 @@ class SciTEHaiku : public SciTEBase {
 	MainWindow *window = nullptr;
 	RootView *root = nullptr;
 	BMenuBar *menuBar = nullptr;
+	BToolBar *toolBar = nullptr;
+	std::unique_ptr<BMessage> printSettings;
 	TabBar *tabBar = nullptr;
 	BView *content = nullptr;
 	SplitBar *splitBar = nullptr;
@@ -361,6 +378,8 @@ protected:
 	void SetStatusBarText(const char *s) override;
 	void Notify(SCNotification *notification) override;
 	void ShowToolBar() override;
+	void Print(bool showDialog) override;
+	void PrintSetup() override;
 	void ShowTabBar() override;
 	void ShowStatusBar() override;
 	void ActivateWindow(const char *timestamp) override;
@@ -713,6 +732,9 @@ void SciTEHaiku::CreateMenu() {
 	AddItem(exportMenu, "As LaTeX...", IDM_SAVEASTEX);
 	AddItem(exportMenu, "As XML...", IDM_SAVEASXML);
 	AddSeparator(file);
+	AddItem(file, "Page Setup...", IDM_PRINTSETUP);
+	AddItem(file, "Print...", IDM_PRINT, "Ctrl+P");
+	AddSeparator(file);
 	AddItem(file, "Load Session...", IDM_LOADSESSION);
 	AddItem(file, "Save Session...", IDM_SAVESESSION);
 	AddSeparator(file, IDM_MRU_SEP, false);
@@ -772,6 +794,7 @@ void SciTEHaiku::CreateMenu() {
 	AddItem(view, "Toggle all folds", IDM_TOGGLE_FOLDALL);
 	AddSeparator(view);
 	AddItem(view, "Full Screen", IDM_FULLSCREEN, "F11");
+	AddItem(view, "Tool Bar", IDM_VIEWTOOLBAR);
 	AddItem(view, "Tab Bar", IDM_VIEWTABBAR);
 	AddItem(view, "Status Bar", IDM_VIEWSTATUSBAR);
 	AddSeparator(view);
@@ -900,6 +923,11 @@ void SciTEHaiku::CheckMenus() {
 	CheckAMenuItem(IDM_VIEWTABBAR, tabVisible);
 
 	EnableAMenuItem(IDM_FINDINFILES, !jobQueue.IsExecuting());
+
+	toolBar->SetActionEnabled(msgTool + IDM_FINDINFILES, !jobQueue.IsExecuting());
+	toolBar->SetActionEnabled(msgTool + IDM_COMPILE, !jobQueue.IsExecuting());
+	toolBar->SetActionEnabled(msgTool + IDM_BUILD, !jobQueue.IsExecuting());
+	toolBar->SetActionEnabled(msgTool + IDM_STOPEXECUTE, jobQueue.IsExecuting());
 }
 
 void SciTEHaiku::AddToPopUp(const char *label, int cmd, bool enabled) {
@@ -963,6 +991,9 @@ void SciTEHaiku::CreateUI() {
 	for (const MenuEntry &entry : menuEntries)
 		entry.item->SetTarget(window);
 
+	toolBar = CreateToolBar(window, [this](const char *label) { return Translate(label); });
+	toolBar->Hide();
+	root->AddChild(toolBar);
 	tabBar = new TabBar(this);
 	root->AddChild(tabBar);
 	content = new BView(BRect(0, 0, width, height), "content", B_FOLLOW_NONE, 0);
@@ -1025,6 +1056,13 @@ void SciTEHaiku::Layout() {
 	menuBar->MoveTo(0, 0);
 	menuBar->ResizeTo(width, menuHeight);
 	float y = menuHeight + 1;
+
+	if (!toolBar->IsHidden(toolBar)) {
+		const float toolHeight = ceilf(toolBar->MinSize().height);
+		toolBar->MoveTo(0, y);
+		toolBar->ResizeTo(width, toolHeight);
+		y += toolHeight + 1;
+	}
 
 	if (!tabBar->IsHidden(tabBar)) {
 		font_height fh;
@@ -1105,7 +1143,13 @@ void SciTEHaiku::MoveSplit(BPoint screenWhere) {
 }
 
 void SciTEHaiku::ShowToolBar() {
-	// There is no tool bar in this version.
+	if (tbVisible == toolBar->IsHidden(toolBar)) {
+		if (tbVisible)
+			toolBar->Show();
+		else
+			toolBar->Hide();
+	}
+	Layout();
 }
 
 void SciTEHaiku::ShowTabBar() {
@@ -1306,6 +1350,7 @@ bool SciTEHaiku::Key(BMessage *message) {
 		{"Ctrl+n", IDM_NEW}, {"Ctrl+o", IDM_OPEN}, {"Ctrl+Shift+O", IDM_OPENSELECTED},
 		{"Ctrl+r", IDM_REVERT}, {"Ctrl+w", IDM_CLOSE}, {"Ctrl+F4", IDM_CLOSE},
 		{"Ctrl+s", IDM_SAVE}, {"Ctrl+Shift+S", IDM_SAVEAS}, {"Ctrl+Shift+P", IDM_SAVEACOPY},
+		{"Ctrl+p", IDM_PRINT},
 		{"Ctrl+q", IDM_BLOCK_COMMENT},
 		{"Ctrl+z", IDM_UNDO}, {"Ctrl+y", IDM_REDO}, {"Ctrl+x", IDM_CUT}, {"Ctrl+c", IDM_COPY},
 		{"Ctrl+v", IDM_PASTE}, {"Ctrl+d", IDM_DUPLICATE}, {"Ctrl+a", IDM_SELECTALL},
@@ -1356,6 +1401,10 @@ void SciTEHaiku::OpenRefs(BMessage *message) {
 }
 
 void SciTEHaiku::Message(BMessage *message) {
+	if ((message->what & 0xffff0000) == msgTool) {
+		Command(message->what - msgTool);
+		return;
+	}
 	switch (message->what) {
 	case msgCommand:
 		menuSource = message->GetInt32("source", 0);
@@ -1578,6 +1627,163 @@ void SciTEHaiku::SetFileProperties(PropSetFile &ps) {
 	if (filePath.AsInternal()[0] == '.')
 		fa += "H";
 	ps.Set("FileAttr", fa);
+}
+
+// ---------------------------------------------------------------- Printing
+
+void SciTEHaiku::PrintSetup() {
+	BPrintJob job("SciTE");
+	if (printSettings)
+		job.SetSettings(new BMessage(*printSettings));	// The job owns its copy
+	dialogsOnScreen++;
+	const status_t status = job.ConfigPage();
+	dialogsOnScreen--;
+	if (status == B_OK)
+		printSettings.reset(job.Settings());
+}
+
+// Modelled on SciTEWin::Print. Units are points: Haiku lays out pages at 72 dpi.
+void SciTEHaiku::Print(bool showDialog) {
+	RemoveFindMarks();
+	const SA::Position length = wEditor.Length();
+	if (!length)
+		return;
+
+	BPrintJob job(filePath.IsUntitled() ? "SciTE" : filePath.Name().AsInternal());
+	dialogsOnScreen++;
+	bool configured = true;
+	if (printSettings)
+		job.SetSettings(new BMessage(*printSettings));
+	else
+		configured = job.ConfigPage() == B_OK;
+	if (configured && showDialog)
+		configured = job.ConfigJob() == B_OK;
+	dialogsOnScreen--;
+	if (!configured)
+		return;	// Cancelled, or no printer
+	printSettings.reset(job.Settings());
+
+	const BRect paper = job.PaperRect();
+	const BRect printable = job.PrintableRect();
+
+	// print.margins is left, right, top, bottom in hundredths of a millimetre.
+	int margins[4] = {};
+	sscanf(props.GetString("print.margins").c_str(), "%d,%d,%d,%d",
+		&margins[0], &margins[1], &margins[2], &margins[3]);
+	auto inside = [](int hundredths, float unprintable) {
+		return std::max(0.0f, hundredths * 72.0f / 2540.0f - unprintable);
+	};
+	const float left = inside(margins[0], printable.left - paper.left);
+	const float right = printable.Width() - inside(margins[1], paper.right - printable.right);
+	float top = inside(margins[2], printable.top - paper.top);
+	float bottom = printable.Height() - inside(margins[3], paper.bottom - printable.bottom);
+
+	// Fonts of the header and footer.
+	struct Band {
+		std::string format;
+		BFont font;
+		rgb_color fore;
+		float ascent = 0;
+		float height = 0;
+	};
+	auto band = [this](const char *formatKey, const char *styleKey) {
+		Band b;
+		b.format = props.GetString(formatKey);
+		const StyleDefinition style(props.GetString(styleKey));
+		b.font = *be_plain_font;
+		uint16 face = 0;
+		if (style.IsBold())
+			face |= B_BOLD_FACE;
+		if (style.italics)
+			face |= B_ITALIC_FACE;
+		// The face first: an unknown family (Arial) leaves the font as it is.
+		if (face)
+			b.font.SetFace(face);
+		if (style.specified & StyleDefinition::sdFont)
+			b.font.SetFamilyAndFace(style.font.c_str(), face ? face : B_REGULAR_FACE);
+		b.font.SetSize((style.specified & StyleDefinition::sdSize) ? style.size : 9);
+		const SA::Colour fore = style.Fore();
+		b.fore = make_color(fore & 0xff, (fore >> 8) & 0xff, (fore >> 16) & 0xff);
+		font_height fh;
+		b.font.GetHeight(&fh);
+		b.ascent = ceilf(fh.ascent);
+		b.height = ceilf(fh.ascent + fh.descent + fh.leading);
+		return b;
+	};
+	const Band header = band("print.header.format", "print.header.style");
+	const Band footer = band("print.footer.format", "print.footer.style");
+	if (!header.format.empty())
+		top += header.height * 1.5f;
+	if (!footer.format.empty())
+		bottom -= footer.height * 1.5f;
+
+	PropSetFile propsPrint;
+	propsPrint.superPS = &props;
+	SetFileProperties(propsPrint);
+
+	// A window which is never shown holds the view that draws the pages.
+	BWindow *sheet = new BWindow(BRect(0, 0, printable.Width(), printable.Height()), "print",
+		B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL, 0);
+	PageView *page = new PageView(sheet->Bounds());
+	sheet->AddChild(page);
+
+	SA::RangeToFormatFull range {};
+	range.hdc = static_cast<BView *>(page);
+	range.hdcTarget = static_cast<BView *>(page);
+	range.rc.left = static_cast<int>(left);
+	range.rc.top = static_cast<int>(top);
+	range.rc.right = static_cast<int>(right);
+	range.rc.bottom = static_cast<int>(bottom);
+	range.rcPage.right = static_cast<int>(printable.Width());
+	range.rcPage.bottom = static_cast<int>(printable.Height());
+	range.chrg.cpMax = length;
+
+	auto drawBand = [&](const Band &b, const char *formatKey, float textTop, float ruleY) {
+		const std::string text = propsPrint.GetExpandedString(formatKey);
+		page->SetFont(&b.font);
+		page->SetHighColor(b.fore);
+		page->SetLowColor(make_color(255, 255, 255));
+		page->DrawString(text.c_str(), BPoint(range.rc.left + 5, textTop + b.ascent));
+		page->StrokeLine(BPoint(range.rc.left, ruleY), BPoint(range.rc.right, ruleY));
+	};
+
+	const int32 firstPage = std::max<int32>(1, job.FirstPage());
+	const int32 lastPage = job.LastPage();
+	job.BeginJob();
+	int32 spooled = 0;
+	SA::Position printed = 0;
+	for (int32 pageNumber = 1; printed < length && pageNumber <= lastPage && job.CanContinue(); pageNumber++) {
+		range.chrg.cpMin = printed;
+		// Measure first, to know where the next page starts.
+		const SA::Position next = wEditor.FormatRangeFull(false, &range);
+		if (next <= printed)
+			break;
+		if (pageNumber >= firstPage) {
+			propsPrint.Set("CurrentPage", std::to_string(pageNumber));
+			page->paint = [&]() {
+				if (!header.format.empty()) {
+					drawBand(header, "print.header.format",
+						range.rc.top - header.height * 1.5f, range.rc.top - header.height / 4);
+				}
+				wEditor.FormatRangeFull(true, &range);
+				if (!footer.format.empty()) {
+					drawBand(footer, "print.footer.format",
+						range.rc.bottom + footer.height / 2, range.rc.bottom + footer.height / 4);
+				}
+			};
+			job.DrawView(page, page->Bounds(), B_ORIGIN);
+			job.SpoolPage();
+			spooled++;
+		}
+		printed = next;
+	}
+	wEditor.FormatRange(false, nullptr);
+	if (spooled && job.CanContinue())
+		job.CommitJob();
+	else
+		job.CancelJob();
+	sheet->Lock();
+	sheet->Quit();
 }
 
 // ---------------------------------------------------------------- Message boxes

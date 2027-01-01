@@ -1,13 +1,13 @@
 #!/bin/sh
 # Haiku only: out/scite-VERSION-REVISION-x86_64.hpkg from bin/ (make -C haiku
-# package builds first). REVISION=2: a new package of the same version.
+# package builds first). REVISION=3: a new package of the same version.
 set -e
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Haiku ] || { echo "package.sh: run it on Haiku" >&2; exit 1; }
 [ -x bin/SciTE ] || { echo "package.sh: first: make -C haiku" >&2; exit 1; }
 
 version=5.7.0
-revision=${REVISION:-1}
+revision=${REVISION:-2}
 out=out/scite-$version-$revision-x86_64.hpkg
 mkdir -p out
 root=$(mktemp -d out/package.XXXXXX)

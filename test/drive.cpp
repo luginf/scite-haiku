@@ -3,7 +3,7 @@
 //   drive type <text>      type into the focused view of the frontmost window
 //   drive key <char> [mods] [keycode]
 //   drive button <n>       press button n of the frontmost dialog
-//   drive click <x> <y>    (not provided: use the commands above)
+//   drive click <x> <y>    left click at a screen position, over the main window
 #include <Application.h>
 #include <InterfaceDefs.h>
 #include <Message.h>
@@ -30,7 +30,9 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	status_t status = B_OK;
-	BMessenger app("application/x-vnd.scintilla-SciTE", -1, &status);
+	// DRIVE_APP: drive another application, such as print_server for its dialogs.
+	const char *signature = getenv("DRIVE_APP");
+	BMessenger app(signature ? signature : "application/x-vnd.scintilla-SciTE", -1, &status);
 	if (status != B_OK) {
 		puts("SciTE is not running");
 		return 1;
@@ -38,7 +40,8 @@ int main(int argc, char **argv) {
 	// Ask app_server for the windows: the application cannot answer while a
 	// modal dialog is open. The main window has " SciTE" in its title.
 	BMessenger window, main, dialog;
-	const team_id team = app.Team();
+	// DRIVE_TEAM: the windows of a team which is not an application.
+	const team_id team = getenv("DRIVE_TEAM") ? atoi(getenv("DRIVE_TEAM")) : app.Team();
 	int32 count = 0;
 	int32 *tokens = get_token_list(team, &count);
 	for (int i = 0; i < count; i++) {
@@ -47,7 +50,18 @@ int main(int argc, char **argv) {
 			continue;
 		BMessenger::Private(window).SetTo(info->team, info->client_port, info->client_token);
 		const BString title(info->name);
-		const bool shown = info->show_hide_level <= 0 && info->feel < 1024;
+		const bool shown = info->show_hide_level <= 0 && (info->feel < 1024 || signature);
+		// Escape to every window, menus included, which closes an open menu.
+		if (argc > 1 && !strcmp(argv[1], "escape") && info->show_hide_level <= 0) {
+			BMessage message(B_KEY_DOWN);
+			message.AddInt32("raw_char", B_ESCAPE);
+			message.AddInt8("byte", B_ESCAPE);
+			message.AddString("bytes", "\x1b");
+			BMessenger focus(window);
+			BMessenger::Private hidden(focus);
+			hidden.SetTo(hidden.Team(), hidden.Port(), B_PREFERRED_TOKEN);
+			focus.SendMessage(&message);
+		}
 		if (argc > 1 && !strcmp(argv[1], "list") && shown)
 			printf("window: %s\n", title.String());
 		if (shown && (title.FindFirst(" - SciTE") >= 0 || title.FindFirst(" * SciTE") >= 0 || title.FindFirst(" ? SciTE") >= 0))
@@ -66,6 +80,28 @@ int main(int argc, char **argv) {
 		app.SendMessage(&message);
 	}
 	const BMessenger &front = dialog.IsValid() ? dialog : main;
+	if (argc > 3 && !strcmp(argv[1], "click")) {
+		// Moving the pointer makes the window aware of the view below it, so
+		// the button messages sent to its preferred handler reach that view.
+		const BPoint where(atof(argv[2]), atof(argv[3]));
+		set_mouse_position(where.x - 1, where.y);
+		snooze(100000);
+		set_mouse_position(where.x, where.y);
+		snooze(200000);
+		BMessenger focus(dialog.IsValid() ? dialog : main);
+		BMessenger::Private hidden(focus);
+		hidden.SetTo(hidden.Team(), hidden.Port(), B_PREFERRED_TOKEN);
+		for (const uint32 what : {B_MOUSE_DOWN, B_MOUSE_UP}) {
+			BMessage message(what);
+			message.AddInt64("when", system_time());
+			message.AddPoint("screen_where", where);
+			message.AddInt32("buttons", what == B_MOUSE_DOWN ? B_PRIMARY_MOUSE_BUTTON : 0);
+			message.AddInt32("modifiers", 0);
+			message.AddInt32("clicks", 1);
+			focus.SendMessage(&message);
+			snooze(100000);
+		}
+	}
 	if (argc > 2 && !strcmp(argv[1], "cmd")) {
 		BMessage message('cmnd');
 		message.AddInt32("id", atoi(argv[2]));

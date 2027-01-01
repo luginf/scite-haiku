@@ -3,6 +3,8 @@
 [SciTE](https://www.scintilla.org/SciTE.html) 5.7.0 (Scintilla 5.7.0, Lexilla 5.6.0) with a
 native Haiku user interface (Be API, no GTK or Qt).
 
+![SciTE on Haiku showing this README, with the tool bar](screenshots/scite-haiku.png)
+
 The icon is a vector redrawing of the SciTE ball (`haiku/icon.py`).
 
 ## Install
@@ -10,16 +12,26 @@ The icon is a vector redrawing of the SciTE ball (`haiku/icon.py`).
 Download the `.hpkg` of the [latest release](https://github.com/luginf/scite-haiku/releases/latest)
 (Haiku x86_64, R1~beta6 or later), open it and click Install, or:
 
-    pkgman install /path/to/scite-5.7.0-1-x86_64.hpkg
+    pkgman install /path/to/scite-5.7.0-2-x86_64.hpkg
 
 SciTE is then in the Deskbar, under Applications, and on the command line:
 
     scite notes.txt &      # or SciTE; each call opens its own window
 
+## Tool bar and printing
+
+The tool bar is hidden at start, as in SciTE elsewhere: show it with
+View > Tool Bar, or keep it with `toolbar.visible=1` in the user options file.
+Its icons are those of SciTE on GTK (copyright 1998 Dean S. Jones).
+
+File > Page Setup and File > Print use the printers of Haiku, with the
+`print.*` settings of SciTE (header, footer, margins, colours). The whole
+document is printed, or a range of pages.
+
 ## Build (on Haiku, x86_64)
 
     make -C haiku              # bin/SciTE and its property files
-    make -C haiku package      # out/scite-VERSION-1-x86_64.hpkg
+    make -C haiku package      # out/scite-VERSION-2-x86_64.hpkg
     make -C haiku install      # ~/config/non-packaged, Deskbar entry, `scite` command
 
 From a Linux host with an `ssh haiku` alias, `./sync.sh` copies the sources to
@@ -34,10 +46,14 @@ All, Find in Files, incremental search, filter, Go To, Compile and Go with the
 output pane, stopping a command, a Lua startup script, HTML export, opening
 files sent by Tracker (refs), sessions restored at start, and the indentation, parameters and About dialogs.
 
+Tool bar buttons and tabs clicked with the mouse. Printing to the Haiku
+"Preview" printer (header, footer, colours, wrapped lines, page breaks, a page
+range). Not tried on a real printer or a PostScript or PDF driver.
+
 ## Present but not tested
 
-Anything that needs the mouse (context menu, clicking and closing tabs,
-dragging the split bar, dropping files), the recent files menu, the RTF,
+The context menu, closing a tab with the mouse, dragging the split bar,
+dropping files, the recent files menu, the RTF,
 PDF, LaTeX and XML exports, SciTE Help, user defined tools and key bindings.
 
 Settings live in `~/config/settings/SciTE/` (`SciTEUser.properties`).
@@ -51,7 +67,7 @@ the same key. Exception: Command+Q quits; Control+Q comments a block.
 
 ## Not done
 
-- Tool bar, printing, Lua user strips (`scite.StripShow`), the director
+- Printing only the selection. Lua user strips (`scite.StripShow`), the director
   interface and "open in the running instance".
 - Find and Replace are dialog windows, not strips; they keep no history list.
 - The Haiku port of Scintilla has no idle-time styling and is incomplete for
