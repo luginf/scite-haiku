@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <ctime>
 
+#include <utility>
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
@@ -21,16 +23,16 @@
 #include <set>
 #include <optional>
 #include <algorithm>
+#include <ranges>
+#include <iterator>
 #include <memory>
 #include <chrono>
 #include <atomic>
 #include <mutex>
 
-#include "ILoader.h"
-
 #include "ScintillaTypes.h"
 #include "ScintillaCall.h"
-
+#include "ILoader.h"
 #include "SciLexer.h"
 
 #include "GUI.h"
@@ -47,6 +49,7 @@
 #include "JobQueue.h"
 #include "Cookie.h"
 #include "Worker.h"
+#include "Utf8_16.h"
 #include "FileWorker.h"
 #include "MatchMarker.h"
 #include "Searcher.h"
@@ -54,18 +57,18 @@
 
 const GUI::gui_char defaultSessionFileName[] = GUI_TEXT("SciTE.session");
 
-void BufferDocReleaser::operator()(void *pDoc) noexcept {
+void BufferDocReleaser::operator()(SA::IDocumentEditable *pDoc) noexcept {
 	if (pDoc) {
 		try {
-			pSci->ReleaseDocument(pDoc);
+			pDoc->Release();
 		} catch (...) {
-			// ReleaseDocument must not throw, ignore if it does.
+			// Release must not throw, ignore if it does.
 		}
 	}
 }
 
 Buffer::Buffer() :
-	file(), isDirty(false), isReadOnly(false), failedSave(false), useMonoFont(false), lifeState(LifeState::empty),
+	isDirty(false), isReadOnly(false), failedSave(false), useMonoFont(false), lifeState(LifeState::empty),
 	unicodeMode(UniMode::uni8Bit), fileModTime(0), fileModLastAsk(0), documentModTime(0),
 	findMarks(FindMarks::none), futureDo(FutureDo::none) {}
 
@@ -89,7 +92,7 @@ void Buffer::Init() {
 	doc.reset();
 }
 
-void Buffer::SetTimeFromFile() {
+void Buffer::SetTimeFromFile() noexcept {
 	fileModTime = file.ModifiedTime();
 	fileModLastAsk = fileModTime;
 	documentModTime = fileModTime;
@@ -98,6 +101,14 @@ void Buffer::SetTimeFromFile() {
 
 void Buffer::DocumentModified() noexcept {
 	documentModTime = time(nullptr);
+}
+
+void Buffer::WantReload() noexcept {
+	if (fileModTime) {
+		// Signal that the file should be reloaded by decreasing its modification time so file on
+		// disk appears newer. Only do this for a valid modification time.
+		fileModTime--;
+	}
 }
 
 bool Buffer::NeedsSave(int delayBeforeSave) const  noexcept {
@@ -112,14 +123,14 @@ void Buffer::CompleteLoading() noexcept {
 	}
 }
 
-void Buffer::CompleteStoring() {
+void Buffer::CompleteStoring() noexcept {
 	if (pFileWorker && !pFileWorker->IsLoading()) {
 		pFileWorker.reset();
 	}
 	SetTimeFromFile();
 }
 
-void Buffer::AbandonAutomaticSave() {
+void Buffer::AbandonAutomaticSave() const noexcept {
 	if (pFileWorker && !pFileWorker->IsLoading()) {
 		const FileStorer *pFileStorer = dynamic_cast<FileStorer *>(pFileWorker.get());
 		if (pFileStorer && !pFileStorer->visibleProgress) {
@@ -128,6 +139,8 @@ void Buffer::AbandonAutomaticSave() {
 		}
 	}
 }
+
+namespace {
 
 constexpr Buffer::FutureDo operator&(Buffer::FutureDo a, Buffer::FutureDo b) noexcept {
 	return static_cast<Buffer::FutureDo>(static_cast<int>(a) & static_cast<int>(b));
@@ -141,6 +154,8 @@ constexpr Buffer::FutureDo operator~(Buffer::FutureDo a) noexcept {
 	return static_cast<Buffer::FutureDo>(~static_cast<int>(a));
 }
 
+}
+
 void Buffer::ScheduleFinishSave() noexcept {
 	isDirty = false;
 	failedSave = false;
@@ -152,11 +167,11 @@ bool Buffer::FinishSave() noexcept {
 	if ((futureDo & FutureDo::finishSave) != FutureDo::finishSave) {
 		return false;
 	}
-	futureDo = futureDo & ~(FutureDo::finishSave);
+	futureDo = futureDo & ~FutureDo::finishSave;
 	return true;
 }
 
-void Buffer::CancelLoad() {
+void Buffer::CancelLoad() noexcept {
 	// Complete any background loading
 	if (pFileWorker && pFileWorker->IsLoading()) {
 		pFileWorker->Cancel();
@@ -269,7 +284,7 @@ void BufferList::SetCurrent(BufferIndex index) noexcept {
 	current = index;
 }
 
-void BufferList::PopStack() {
+void BufferList::PopStack() noexcept {
 	for (BufferIndex i = 0; i < length - 1; ++i) {
 		BufferIndex index = stack[i + 1];
 		// adjust the index for items that will move in buffers[]
@@ -279,19 +294,19 @@ void BufferList::PopStack() {
 	}
 }
 
-BufferIndex BufferList::StackNext() {
+BufferIndex BufferList::StackNext() noexcept {
 	if (++stackcurrent >= length)
 		stackcurrent = 0;
 	return stack[stackcurrent];
 }
 
-BufferIndex BufferList::StackPrev() {
+BufferIndex BufferList::StackPrev() noexcept {
 	if (--stackcurrent < 0)
 		stackcurrent = length - 1;
 	return stack[stackcurrent];
 }
 
-void BufferList::MoveToStackTop(BufferIndex index) {
+void BufferList::MoveToStackTop(BufferIndex index) noexcept {
 	// shift top chunk of stack down into the slot that index occupies
 	bool move = false;
 	for (BufferIndex i = length - 1; i > 0; --i) {
@@ -310,7 +325,7 @@ void BufferList::CommitStackSelection() {
 	stackcurrent = 0;
 }
 
-void BufferList::ShiftTo(BufferIndex indexFrom, BufferIndex indexTo) {
+void BufferList::ShiftTo(BufferIndex indexFrom, BufferIndex indexTo) noexcept {
 	// shift buffer to new place in buffers array
 	if (indexFrom == indexTo ||
 			indexFrom < 0 || indexFrom >= length ||
@@ -367,7 +382,7 @@ BackgroundActivities BufferList::CountBackgroundActivities() const {
 					bg.loaders++;
 				else
 					bg.storers++;
-				bg.fileNameLast = buffers[i].file.AsInternal();
+				bg.fileNameLast = buffers[i].file.AsText();
 				bg.totalWork += buffers[i].pFileWorker->SizeJob();
 				bg.totalProgress += buffers[i].pFileWorker->ProgressMade();
 			}
@@ -376,7 +391,7 @@ BackgroundActivities BufferList::CountBackgroundActivities() const {
 	return bg;
 }
 
-bool BufferList::SavingInBackground() const {
+bool BufferList::SavingInBackground() const noexcept {
 	for (int i = 0; i<length; i++) {
 		if (buffers[i].pFileWorker && !buffers[i].pFileWorker->IsLoading() && !buffers[i].pFileWorker->FinishedJob()) {
 			return true;
@@ -409,22 +424,22 @@ void BufferList::SetVisible(BufferIndex index, bool visible) {
 	}
 }
 
-void *SciTEBase::GetDocumentAt(BufferIndex index) {
+SA::IDocumentEditable *SciTEBase::GetDocumentAt(BufferIndex index) {
 	if (index < 0 || index >= buffers.size()) {
 		return nullptr;
 	}
 	if (!buffers.buffers[index].doc) {
 		// Create a new document buffer
-		buffers.buffers[index].doc = BufferDoc(wEditor.CreateDocument(0, SA::DocumentOption::Default), docReleaser);
+		buffers.buffers[index].doc.reset(wEditor.CreateDocument(0, SA::DocumentOption::Default));
 	}
 	return buffers.buffers[index].doc.get();
 }
 
-void SciTEBase::SwitchDocumentAt(BufferIndex index, void *pdoc) {
+void SciTEBase::SwitchDocumentAt(BufferIndex index, SA::IDocumentEditable *pdoc) {
 	if (index < 0 || index >= buffers.size()) {
 		return;
 	}
-	buffers.buffers[index].doc = BufferDoc(pdoc, docReleaser);
+	buffers.buffers[index].doc.reset(pdoc);
 	if (index == buffers.Current()) {
 		wEditor.SetDocPointer(buffers.buffers[index].doc.get());
 	}
@@ -562,13 +577,7 @@ void SciTEBase::ClearDocument() {
 }
 
 void SciTEBase::CreateBuffers() {
-	int buffersWanted = props.GetInt("buffers");
-	if (buffersWanted > bufferMax) {
-		buffersWanted = bufferMax;
-	}
-	if (buffersWanted < 1) {
-		buffersWanted = 1;
-	}
+	const BufferIndex buffersWanted = std::clamp(props.GetInt("buffers"), 1, bufferMax);
 	buffers.Allocate(buffersWanted);
 }
 
@@ -576,8 +585,8 @@ void SciTEBase::InitialiseBuffers() {
 	if (!buffers.initialised) {
 		buffers.initialised = true;
 		// First document is the default from creation of control
-		buffers.buffers[0].doc = BufferDoc(wEditor.DocPointer(), docReleaser);
-		wEditor.AddRefDocument(buffers.buffers[0].doc.get()); // We own this reference
+		buffers.buffers[0].doc.reset(wEditor.DocPointer());
+		buffers.buffers[0].doc->AddRef(); // We own this reference
 		if (buffers.size() == 1) {
 			// Single buffer mode, delete the Buffers main menu entry
 			DestroyMenuItem(menuBuffers, 0);
@@ -595,7 +604,9 @@ FilePath SciTEBase::UserFilePath(const GUI::gui_char *name) {
 	return FilePath(GetSciteUserHome(), nameWithVisibility.c_str());
 }
 
-static std::string IndexPropKey(const char *bufPrefix, BufferIndex bufIndex, const char *bufAppendix) {
+namespace {
+
+std::string IndexPropKey(const char *bufPrefix, BufferIndex bufIndex, const char *bufAppendix) {
 	std::string pKey = bufPrefix;
 	pKey += '.';
 	pKey += StdStringFromInteger(bufIndex + 1);
@@ -604,6 +615,20 @@ static std::string IndexPropKey(const char *bufPrefix, BufferIndex bufIndex, con
 		pKey += bufAppendix;
 	}
 	return pKey;
+}
+
+std::vector<std::string> GetIndexedProps(const PropSetFile &propsSession, const char *prefix, const char *appendix) {
+	std::vector<std::string> result;
+	for (int i = 0;; i++) {
+		const std::string propKey = IndexPropKey(prefix, i, appendix);
+		const std::string_view propStr = propsSession.Get(propKey);
+		if (propStr.empty())
+			break;
+		result.emplace_back(propStr);
+	}
+	return result;
+}
+
 }
 
 void SciTEBase::LoadSessionFile(const GUI::gui_char *sessionName) {
@@ -623,14 +648,14 @@ void SciTEBase::LoadSessionFile(const GUI::gui_char *sessionName) {
 }
 
 void SciTEBase::RestoreRecentMenu() {
-	const FilePosition fp(SelectedRange(0, 0), 0);
+	const FilePosition fp(SelectedRange(0, 0), {});
 
 	DeleteFileStackMenu();
 
 	for (int i = 0; i < fileStackMax; i++) {
 		std::string propKey = IndexPropKey("mru", i, "path");
 		std::string propStr = propsSession.GetString(propKey);
-		if (propStr == "")
+		if (propStr.empty())
 			continue;
 		AddFileToStack(RecentFile(GUI::StringFromUTF8(propStr), fp));
 	}
@@ -642,7 +667,7 @@ namespace {
 
 std::vector<SA::Line> LinesFromString(const std::string &s) {
 	std::vector<SA::Line> result;
-	if (s.length()) {
+	if (!s.empty()) {
 		size_t start = 0;
 		for (;;) {
 			const SA::Line line = IntegerFromText(s.c_str() + start) - 1;
@@ -659,7 +684,7 @@ std::vector<SA::Line> LinesFromString(const std::string &s) {
 std::string StringFromLines(const std::vector<SA::Line> &lines) {
 	std::string result;
 	for (const SA::Line line : lines) {
-		if (result.length()) {
+		if (!result.empty()) {
 			result.append(",");
 		}
 		std::string sLine = std::to_string(line + 1);
@@ -680,21 +705,8 @@ void SciTEBase::RestoreFromSession(const Session &session) {
 
 void SciTEBase::RestoreSession() {
 	if (props.GetInt("save.find") != 0) {
-		for (int i = 0;; i++) {
-			const std::string propKey = IndexPropKey("search", i, "findwhat");
-			const std::string_view propStr = propsSession.Get(propKey);
-			if (propStr == "")
-				break;
-			memFinds.Append(propStr);
-		}
-
-		for (int i = 0;; i++) {
-			const std::string propKey = IndexPropKey("search", i, "replacewith");
-			const std::string_view propStr = propsSession.Get(propKey);
-			if (propStr == "")
-				break;
-			memReplaces.Append(propStr);
-		}
+		memFinds.AppendList(GetIndexedProps(propsSession, "search", "findwhat"));
+		memReplaces.AppendList(GetIndexedProps(propsSession, "search", "replacewith"));
 	}
 
 	// Comment next line if you don't want to close all buffers before restoring session
@@ -702,17 +714,17 @@ void SciTEBase::RestoreSession() {
 
 	Session session;
 
-	for (int i = 0; i < bufferMax; i++) {
+	for (BufferIndex i = 0; i < bufferMax; i++) {
 		std::string propKey = IndexPropKey("buffer", i, "path");
 		std::string propStr = propsSession.GetString(propKey);
-		if (propStr == "")
+		if (propStr.empty())
 			continue;
 
 		BufferState bufferState;
 		bufferState.file.Set(GUI::StringFromUTF8(propStr));
 
 		propKey = IndexPropKey("buffer", i, "current");
-		if (propsSession.GetInt(propKey.c_str()))
+		if (propsSession.GetInt(propKey))
 			session.pathActive = bufferState.file;
 
 		propKey = IndexPropKey("buffer", i, "scroll");
@@ -721,12 +733,17 @@ void SciTEBase::RestoreSession() {
 		propKey = IndexPropKey("buffer", i, "position");
 		const SA::Position pos = propsSession.GetInteger(propKey) - 1;	// -1 for 1 -> 0 based
 
-		bufferState.file.filePosition = FilePosition(SelectedRange(pos, pos), scroll);
+		bufferState.file.filePosition = FilePosition(SelectedRange(pos, pos), { scroll, 0 });
 
 		if (props.GetInt("session.bookmarks")) {
 			propKey = IndexPropKey("buffer", i, "bookmarks");
 			propStr = propsSession.GetString(propKey);
 			bufferState.bookmarks = LinesFromString(propStr);
+		}
+
+		if (props.GetInt("session.readonly")) {
+			propKey = IndexPropKey("buffer", i, "readonly");
+			bufferState.readOnly = (propsSession.GetInt(propKey) == 1);
 		}
 
 		if (props.GetInt("fold") && !props.GetInt("fold.on.open") &&
@@ -821,8 +838,8 @@ void SciTEBase::SaveSessionFile(const GUI::gui_char *sessionName) {
 				propKey = IndexPropKey("buffer", i, "position");
 				fprintf(sessionFile, "%s=%s\n", propKey.c_str(), sPos.c_str());
 
-				const SA::Line scroll = buff.file.filePosition.scrollPosition;
-				const std::string sScroll = std::to_string(scroll);
+				const ScrollDocWithOffset scroll = buff.file.filePosition.scrollPosition;
+				const std::string sScroll = std::to_string(scroll.lineDoc);
 				propKey = IndexPropKey("buffer", i, "scroll");
 				fprintf(sessionFile, "%s=%s\n", propKey.c_str(), sScroll.c_str());
 
@@ -833,15 +850,21 @@ void SciTEBase::SaveSessionFile(const GUI::gui_char *sessionName) {
 
 				if (props.GetInt("session.bookmarks")) {
 					const std::string bmString = StringFromLines(buff.bookmarks);
-					if (bmString.length()) {
+					if (!bmString.empty()) {
 						propKey = IndexPropKey("buffer", i, "bookmarks");
 						fprintf(sessionFile, "%s=%s\n", propKey.c_str(), bmString.c_str());
 					}
 				}
 
+				if (props.GetInt("session.readonly")) {
+					const std::string roString = buff.isReadOnly ? "1" : "0";
+					propKey = IndexPropKey("buffer", i, "readonly");
+					fprintf(sessionFile, "%s=%s\n", propKey.c_str(), roString.c_str());
+				}
+
 				if (props.GetInt("fold") && props.GetInt("session.folds")) {
 					const std::string foldsString = StringFromLines(buff.foldState);
-					if (foldsString.length()) {
+					if (!foldsString.empty()) {
 						propKey = IndexPropKey("buffer", i, "folds");
 						fprintf(sessionFile, "%s=%s\n", propKey.c_str(), foldsString.c_str());
 					}
@@ -861,32 +884,27 @@ void SciTEBase::SaveSessionFile(const GUI::gui_char *sessionName) {
 
 void SciTEBase::SetIndentSettings() {
 	// Get default values
-	const int useTabs = props.GetInt("use.tabs", 1);
-	const int tabSize = props.GetInt("tabsize");
-	const int indentSize = props.GetInt("indent.size");
+	const int useTabsDefault = props.GetInt("use.tabs", 1);
+	const int tabSizeDefault = props.GetInt("tabsize");
+	const int indentSizeDefault = props.GetInt("indent.size");
+
 	// Either set the settings related to the extension or the default ones
-	std::string fileNameForExtension = ExtensionFileName();
-	std::string useTabsChars = props.GetNewExpandString("use.tabs.",
+	const std::string fileNameForExtension = ExtensionFileName();
+
+	const std::string useTabsChars = props.GetNewExpandString("use.tabs.",
 				   fileNameForExtension);
-	if (useTabsChars.length() != 0) {
-		wEditor.SetUseTabs(atoi(useTabsChars.c_str()));
-	} else {
-		wEditor.SetUseTabs(useTabs);
-	}
-	std::string tabSizeForExt = props.GetNewExpandString("tab.size.",
+	const int useTabs = IntegerFromString(useTabsChars, useTabsDefault);
+	wEditor.SetUseTabs(useTabs);
+
+	const std::string tabSizeForExt = props.GetNewExpandString("tab.size.",
 				    fileNameForExtension);
-	if (tabSizeForExt.length() != 0) {
-		wEditor.SetTabWidth(atoi(tabSizeForExt.c_str()));
-	} else if (tabSize != 0) {
-		wEditor.SetTabWidth(tabSize);
-	}
-	std::string indentSizeForExt = props.GetNewExpandString("indent.size.",
+	const int tabSize = IntegerFromString(tabSizeForExt, tabSizeDefault);
+	wEditor.SetTabWidth(tabSize);
+
+	const std::string indentSizeForExt = props.GetNewExpandString("indent.size.",
 				       fileNameForExtension);
-	if (indentSizeForExt.length() != 0) {
-		wEditor.SetIndent(atoi(indentSizeForExt.c_str()));
-	} else {
-		wEditor.SetIndent(indentSize);
-	}
+	const int indentSize = IntegerFromString(indentSizeForExt, indentSizeDefault);
+	wEditor.SetIndent(indentSize);
 }
 
 void SciTEBase::SetEol() {
@@ -922,7 +940,7 @@ void SciTEBase::New() {
 		buffers.SetCurrent(buffers.Add());
 	}
 
-	void *doc = GetDocumentAt(buffers.Current());
+	SA::IDocumentEditable *doc = GetDocumentAt(buffers.Current());
 	wEditor.SetDocPointer(doc);
 
 	FilePath curDirectory(filePath.Directory());
@@ -1174,7 +1192,7 @@ void SciTEBase::EndStackedTabbing() {
 
 void SciTEBase::UpdateTabs(const std::vector<GUI::gui_string> &tabNames) {
 	RemoveAllTabs();
-	for (int t = 0; t < static_cast<int>(tabNames.size()); t++) {
+	for (int t = 0; t < std::ssize(tabNames); t++) {
 		TabInsert(t, tabNames[t].c_str());
 	}
 }
@@ -1183,7 +1201,7 @@ namespace {
 
 GUI::gui_string EscapeFilePath(const FilePath &path, [[maybe_unused]]Title destination) {
 	// Escape '&' characters in path, since they are interpreted in menus.
-	GUI::gui_string escaped(path.AsInternal());
+	GUI::gui_string escaped(path.AsText());
 #if defined(_WIN32)
 	// On Windows, '&' are interpreted in menus and tab names, so we need
 	// the escaped filename
@@ -1200,8 +1218,8 @@ GUI::gui_string AbbreviateWithTilde(const GUI::gui_string &path) {
 #if defined(GTK) || defined(__APPLE__)
 	FilePath homePath = FilePath::UserHomeDirectory();
 	if (homePath.IsSet()) {
-		const GUI::gui_string_view homeDirectory = homePath.AsInternal();
-		if (StartsWith(path, homeDirectory)) {
+		const GUI::gui_string_view homeDirectory = homePath.AsText();
+		if (path.starts_with(homeDirectory)) {
 			return GUI::gui_string(GUI_TEXT("~")) + path.substr(homeDirectory.size());
 		}
 	}
@@ -1319,9 +1337,8 @@ void SciTEBase::SetFileStackMenu() {
 				GUI::gui_string sEntry;
 
 #if defined(_WIN32) || defined(GTK)
-				GUI::gui_string sPos = GUI::StringFromInteger((stackPos + 1) % 10);
-				GUI::gui_string sHotKey = GUI_TEXT("&") + sPos + GUI_TEXT(" ");
-				sEntry = sHotKey;
+				const GUI::gui_string sPos = GUI::StringFromInteger((stackPos + 1) % 10);
+				sEntry = GUI_TEXT("&") + sPos + GUI_TEXT(" ");
 #endif
 
 				const GUI::gui_string path = EscapeFilePath(
@@ -1346,6 +1363,8 @@ bool SciTEBase::AddFileToBuffer(const BufferState &bufferState) {
 				buffers.buffers[iBuffer].file.filePosition = bufferState.file.filePosition;
 				buffers.buffers[iBuffer].foldState = bufferState.foldState;
 				buffers.buffers[iBuffer].bookmarks = bufferState.bookmarks;
+				if (bufferState.readOnly)
+					buffers.buffers[iBuffer].isReadOnly = bufferState.readOnly;
 				if (buffers.buffers[iBuffer].lifeState == Buffer::LifeState::opened) {
 					// File was opened synchronously
 					RestoreState(buffers.buffers[iBuffer], true);
@@ -1392,16 +1411,18 @@ void SciTEBase::RemoveFileFromStack(const FilePath &file) {
 }
 
 FilePosition SciTEBase::GetFilePosition() {
-	return FilePosition(GetSelectedRange(), GetCurrentScrollPosition());
+	return FilePosition(GetSelectedRange(), GetCurrentScrollPosition(), wEditor.SelectionSerialized());
 }
 
 void SciTEBase::DisplayAround(const FilePosition &fp) {
 	if ((fp.selection.position != SA::InvalidPosition) && (fp.selection.anchor != SA::InvalidPosition)) {
-		SetSelection(fp.selection.anchor, fp.selection.position);
+		if (fp.selectionDetails.empty()) {
+			SetSelection(fp.selection.anchor, fp.selection.position);
+		} else {
+			wEditor.SetSelectionSerialized(fp.selectionDetails.c_str());
+		}
 
-		const SA::Line curTop = wEditor.FirstVisibleLine();
-		const SA::Line lineTop = wEditor.VisibleFromDocLine(fp.scrollPosition);
-		wEditor.LineScroll(0, lineTop - curTop);
+		wEditor.ScrollVertical(fp.scrollPosition.lineDoc, fp.scrollPosition.subLine);
 		wEditor.ChooseCaretX();
 	}
 }
@@ -1447,7 +1468,7 @@ void SciTEBase::StackMenuPrev() {
 					rf = rfLast;
 					rfLast.Init();
 				} else {
-					rf = rfCurrent;
+					rf = std::move(rfCurrent);
 					break;
 				}
 			}
@@ -1485,8 +1506,8 @@ void SciTEBase::RemoveToolsMenu() {
 }
 
 void SciTEBase::SetMenuItemLocalised(int menuNumber, int position, int itemID,
-				     const char *text, const char *mnemonic) {
-	GUI::gui_string localised = localiser.Text(text);
+				     std::string_view text, std::string_view mnemonic) {
+	const GUI::gui_string localised = localiser.Text(text);
 	SetMenuItem(menuNumber, position, itemID, localised.c_str(), GUI::StringFromUTF8(mnemonic).c_str());
 }
 
@@ -1498,8 +1519,8 @@ bool SciTEBase::ToolIsImmediate(int item) {
 	propName += itemSuffix;
 
 	const std::string_view command = props.GetWild(propName, FileNameExt().AsUTF8());
-	if (command.length()) {
-		JobMode jobMode(props, item, FileNameExt().AsUTF8().c_str());
+	if (!command.empty()) {
+		JobMode jobMode(props, item, FileNameExt().AsUTF8());
 		return jobMode.jobType == JobSubsystem::immediate;
 	}
 	return false;
@@ -1511,23 +1532,18 @@ void SciTEBase::SetToolsMenu() {
 	RemoveToolsMenu();
 	int menuPos = TOOLS_START;
 	for (int item = 0; item < toolMax; item++) {
-		const int itemID = IDM_TOOLS + item;
-		std::string prefix = "command.name.";
-		prefix += StdStringFromInteger(item);
-		prefix += ".";
-		std::string commandName = props.GetNewExpandString(prefix, FileNameExt().AsUTF8());
-		if (commandName.length()) {
-			std::string sMenuItem = commandName;
-			prefix = "command.shortcut.";
-			prefix += StdStringFromInteger(item);
-			prefix += ".";
-			std::string sMnemonic = props.GetNewExpandString(prefix, FileNameExt().AsUTF8());
-			if (item < 10 && sMnemonic.length() == 0) {
-				sMnemonic += "Ctrl+";
-				sMnemonic += StdStringFromInteger(item);
+		const std::string itemText = StdStringFromInteger(item);
+		const std::string itemSuffix = itemText + ".";
+		const std::string commandNamePrefix = "command.name." + itemSuffix;
+		const std::string commandName = props.GetNewExpandString(commandNamePrefix, FileNameExt().AsUTF8());
+		if (!commandName.empty()) {
+			const std::string shortcutPrefix = "command.shortcut." + itemSuffix;
+			std::string sMnemonic = props.GetNewExpandString(shortcutPrefix, FileNameExt().AsUTF8());
+			if (item < 10 && sMnemonic.empty()) {
+				sMnemonic = "Ctrl+" + itemText;
 			}
-			SetMenuItemLocalised(menuTools, menuPos, itemID, sMenuItem.c_str(),
-					     sMnemonic.length() ? sMnemonic.c_str() : nullptr);
+			const int itemID = IDM_TOOLS + item;
+			SetMenuItemLocalised(menuTools, menuPos, itemID, commandName, sMnemonic);
 			menuPos++;
 		}
 	}
@@ -1562,14 +1578,14 @@ void SciTEBase::ToolsMenu(int item) {
 	const std::string itemSuffix = StdStringFromInteger(item) + ".";
 	const std::string propName = std::string("command.") + itemSuffix;
 	std::string command(props.GetWild(propName, FileNameExt().AsUTF8()));
-	if (command.length()) {
-		JobMode jobMode(props, item, FileNameExt().AsUTF8().c_str());
+	if (!command.empty()) {
+		JobMode jobMode(props, item, FileNameExt().AsUTF8());
 		if (jobQueue.IsExecuting() && (jobMode.jobType != JobSubsystem::immediate))
 			// Busy running a tool and running a second can cause failures.
 			return;
 		if (jobMode.saveBefore == 2 || (jobMode.saveBefore == 1 && (!(CurrentBuffer()->isDirty) || Save())) || SaveIfUnsure() != SaveResult::cancelled) {
 			if (jobMode.isFilter)
-				CurrentBuffer()->fileModTime -= 1;
+				CurrentBuffer()->WantReload();
 			if (jobMode.jobType == JobSubsystem::immediate) {
 				if (extender) {
 					extender->OnExecute(command.c_str());
@@ -1585,7 +1601,7 @@ void SciTEBase::ToolsMenu(int item) {
 
 namespace {
 
-static SA::Line DecodeMessage(const char *cdoc, std::string &sourcePath, int format, SA::Position &column) {
+SA::Line DecodeMessage(const char *cdoc, std::string &sourcePath, int format, SA::Position &column) {
 	sourcePath.clear();
 	column = -1; // default to not detected
 	switch (format) {
@@ -1863,8 +1879,8 @@ static SA::Line DecodeMessage(const char *cdoc, std::string &sourcePath, int for
 			const size_t lenLine = strlen(idLine);
 			const char *file = strstr(cdoc, idFile);
 			const char *line = strstr(cdoc, idLine);
-			const char *lineend = strrchr(cdoc, ':');
 			if (line && file && (line > file)) {
+				const char *lineend = strrchr(cdoc, ':');
 				file += lenFile;
 				const size_t length = line - file;
 				sourcePath.assign(file, length);
@@ -1911,6 +1927,17 @@ static SA::Line DecodeMessage(const char *cdoc, std::string &sourcePath, int for
 			if (length > 0) {
 				sourcePath.assign(startPath, length);
 				const SA::Line sourceNumber = IntegerFromText(endPath + 1) - 1;
+				return sourceNumber;
+			}
+			break;
+		}
+
+	case SCE_ERR_BASH: {
+			const char *bashDiagnosticMark = ": line ";
+			const char *line = strstr(cdoc, bashDiagnosticMark);
+			if (line) {
+				sourcePath.assign(cdoc, line);
+				const SA::Line sourceNumber = IntegerFromText(line + strlen(bashDiagnosticMark)) - 1;
 				return sourceNumber;
 			}
 			break;
@@ -1979,7 +2006,7 @@ void SciTEBase::ShowMessages(SA::Line line) {
 	while ((line < maxLine) && (acc.StyleAt(acc.LineStart(line)) != SCE_ERR_CMD)) {
 		const SA::Position startPosLine = wOutput.LineStart(line);
 		const SA::Position lineEnd = wOutput.LineEnd(line);
-		std::string message = wOutput.StringOfSpan(SA::Span(startPosLine, lineEnd));
+		std::string message = wOutput.StringOfRange(SA::Span(startPosLine, lineEnd));
 		std::string source;
 		SA::Position column = 0;
 		int style = acc.StyleAt(startPosLine);
@@ -2010,7 +2037,7 @@ void SciTEBase::ShowMessages(SA::Line line) {
 			if (msgCurrent.find(message) == std::string::npos) {
 				// Only append unique messages
 				std::string stylesCurrent = wEditor.AnnotationGetStyles(sourceLine);
-				if (msgCurrent.length()) {
+				if (!msgCurrent.empty()) {
 					msgCurrent += "\n";
 					stylesCurrent += '\0';
 				}
@@ -2052,7 +2079,7 @@ void SciTEBase::GoMessage(int dir) {
 					      "error.marker.back", ColourRGB(0xff, 0xff, 0)));
 			wOutput.MarkerAdd(lookLine, 0);
 			wOutput.SetSel(startPosLine, startPosLine);
-			std::string message = wOutput.StringOfSpan(SA::Span(startPosLine, startPosLine + lineLength));
+			std::string message = wOutput.StringOfRange(SA::Span(startPosLine, startPosLine + lineLength));
 			if ((style == SCE_ERR_ESCSEQ) || (style == SCE_ERR_ESCSEQ_UNKNOWN) || (style >= SCE_ERR_ES_BLACK)) {
 				// GCC message with ANSI escape sequences
 				RemoveEscSeq(message);
@@ -2062,30 +2089,29 @@ void SciTEBase::GoMessage(int dir) {
 			SA::Position column;
 			SA::Line sourceLine = DecodeMessage(message.c_str(), source, style, column);
 			if (sourceLine >= 0) {
-				GUI::gui_string sourceString = GUI::StringFromUTF8(source);
-				FilePath sourcePath = FilePath(sourceString).NormalizePath();
+				const GUI::gui_string sourceString = GUI::StringFromUTF8(source);
+				const FilePath sourcePath = FilePath(sourceString).NormalizePath();
 				if (!filePath.Name().SameNameAs(sourcePath)) {
-					FilePath messagePath;
-					bool bExists = false;
-					if (Exists(dirNameAtExecute.AsInternal(), sourceString.c_str(), &messagePath)) {
-						bExists = true;
-					} else if (Exists(dirNameForExecute.AsInternal(), sourceString.c_str(), &messagePath)) {
-						bExists = true;
-					} else if (Exists(filePath.Directory().AsInternal(), sourceString.c_str(), &messagePath)) {
-						bExists = true;
-					} else if (Exists(nullptr, sourceString.c_str(), &messagePath)) {
-						bExists = true;
-					} else {
+					std::optional<FilePath> messagePath = FindPath(sourceString, dirNameAtExecute);
+					if (!messagePath) {
+						messagePath = FindPath(sourceString, dirNameForExecute);
+						if (!messagePath) {
+							messagePath = FindPath(sourceString, filePath.Directory());
+							if (!messagePath) {
+								messagePath = FindPath(sourceString, {});
+							}
+						}
+					}
+					if (!messagePath) {
 						// Look through buffers for name match
 						for (BufferIndex i = buffers.lengthVisible - 1; i >= 0; i--) {
 							if (sourcePath.Name().SameNameAs(buffers.buffers[i].file.Name())) {
 								messagePath = buffers.buffers[i].file;
-								bExists = true;
 							}
 						}
 					}
-					if (bExists) {
-						if (!Open(messagePath, ofSynchronous)) {
+					if (messagePath) {
+						if (!Open(messagePath.value(), ofSynchronous)) {
 							return;
 						}
 						CheckReload();
@@ -2094,13 +2120,11 @@ void SciTEBase::GoMessage(int dir) {
 
 				// If ctag then get line number after search tag or use ctag line number
 				if (style == SCE_ERR_CTAG) {
-					//without following focus GetCTag wouldn't work correct
-					WindowSetFocus(wOutput);
-					std::string cTag = GetCTag();
-					if (cTag.length() != 0) {
-						if (atoi(cTag.c_str()) > 0) {
+					const std::string cTag = GetCTag(&wOutput);
+					if (!cTag.empty()) {
+						if (IsADigit(cTag[0])) {
 							//if tag is linenumber, get line
-							sourceLine = IntegerFromText(cTag.c_str()) - 1;
+							sourceLine = IntPtrFromString(cTag, 0) - 1;
 						} else {
 							findWhat = cTag;
 							FindNext(false);
@@ -2111,17 +2135,21 @@ void SciTEBase::GoMessage(int dir) {
 				}
 
 				else if (style == SCE_ERR_DIFF_MESSAGE) {
-					const bool isAdd = message.find("+++ ") == 0;
+					const bool isAdd = message.starts_with("+++ ");
 					const SA::Line atLine = lookLine + (isAdd ? 1 : 2); // lines are in this order: ---, +++, @@
 					std::string atMessage = GetLine(wOutput, atLine);
-					if (StartsWith(atMessage, "@@ -")) {
+					if (atMessage.starts_with("@@ -")) {
 						size_t atPos = 4; // deleted position starts right after "@@ -"
 						if (isAdd) {
 							const size_t linePlace = atMessage.find(" +", 7);
 							if (linePlace != std::string::npos)
 								atPos = linePlace + 2; // skip "@@ -1,1" and then " +"
 						}
-						sourceLine = IntegerFromText(atMessage.c_str() + atPos) - 1;
+						SA::Line contextLine = atLine + 1;
+						while (GetLine(wOutput, contextLine)[0] == ' ') {
+							contextLine++;
+						}
+						sourceLine = IntegerFromText(atMessage.c_str() + atPos) + contextLine - atLine - 2;
 					}
 				}
 
@@ -2150,7 +2178,7 @@ void SciTEBase::GoMessage(int dir) {
 					//simply move cursor to line, don't do any selection
 					SetSelection(startSourceLine, startSourceLine);
 				}
-				std::replace(message.begin(), message.end(), '\t', ' ');
+				std::ranges::replace(message, '\t', ' ');
 				::Remove(message, std::string("\n"));
 				props.Set("CurrentMessage", message);
 				UpdateStatusBar(false);

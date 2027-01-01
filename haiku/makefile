@@ -1,5 +1,4 @@
 # SciTE for Haiku (native Be API)
-#   pkgman install lexilla_devel
 #   make -C haiku            build into bin/
 #   make -C haiku package    out/scite-VERSION-1-x86_64.hpkg
 #   make -C haiku install    into ~/config/non-packaged, with a Deskbar entry
@@ -9,14 +8,18 @@ TOP := ..
 BIN := $(TOP)/bin
 OBJ := $(TOP)/obj
 APP := $(BIN)/SciTE
-SYSHDR := /boot/system/develop/headers
+LEXLIB := $(BIN)/liblexilla.so
 
-CXXFLAGS := -std=c++17 -O2 -Wall -DNDEBUG -DHAIKU -D__unix__ \
+CXXFLAGS := -std=c++20 -O2 -Wall -Woverloaded-virtual -Wsuggest-override -DNDEBUG -DHAIKU -D__unix__ \
 	-include stdexcept -include system_error \
 	-I. -I$(TOP)/src -I$(TOP)/scintilla/include -I$(TOP)/scintilla/src -I$(TOP)/scintilla/haiku \
-	-I$(TOP)/lexilla/access -I$(SYSHDR)/lexilla -I$(TOP)/lua/src
+	-I$(TOP)/lexilla/access -I$(TOP)/lexilla/include -I$(TOP)/lua/src
 CFLAGS := -O2 -w -DNDEBUG -DLUA_USE_POSIX -DLUA_USE_DLOPEN
-LDLIBS := -llexilla -lbe -ltracker
+LDLIBS := -lbe -ltracker
+
+LEXSOURCES := $(wildcard $(TOP)/lexilla/lexlib/*.cxx) $(wildcard $(TOP)/lexilla/lexers/*.cxx) \
+	$(TOP)/lexilla/src/Lexilla.cxx
+LEXOBJECTS := $(addprefix $(OBJ)/lexilla/,$(notdir $(LEXSOURCES:.cxx=.o)))
 
 SOURCES := $(wildcard $(TOP)/haiku/*.cxx) $(wildcard $(TOP)/src/*.cxx) \
 	$(TOP)/lexilla/access/LexillaAccess.cxx $(TOP)/scintilla/call/ScintillaCall.cxx \
@@ -27,9 +30,9 @@ OBJECTS := $(addprefix $(OBJ)/,$(notdir $(SOURCES:.cxx=.o) $(CSOURCES:.c=.o)))
 vpath %.cxx $(sort $(dir $(SOURCES)))
 vpath %.c $(sort $(dir $(CSOURCES)))
 
-all: $(APP) data
+all: $(APP) $(LEXLIB) data
 
-$(OBJ) $(BIN):
+$(OBJ) $(BIN) $(OBJ)/lexilla:
 	mkdir -p $@
 
 $(OBJ)/%.o: %.cxx | $(OBJ)
@@ -37,6 +40,16 @@ $(OBJ)/%.o: %.cxx | $(OBJ)
 
 $(OBJ)/%.o: %.c | $(OBJ)
 	$(CC) $(CFLAGS) -MMD -c $< -o $@
+
+# Lexilla is a library next to the program, loaded when it starts.
+vpath %.cxx $(TOP)/lexilla/lexlib $(TOP)/lexilla/lexers $(TOP)/lexilla/src
+
+$(OBJ)/lexilla/%.o: %.cxx | $(OBJ)/lexilla
+	$(CXX) -std=c++20 -O2 -w -DNDEBUG -fPIC -I$(TOP)/scintilla/include -I$(TOP)/lexilla/include \
+		-I$(TOP)/lexilla/lexlib -MMD -c $< -o $@
+
+$(LEXLIB): $(LEXOBJECTS) | $(BIN)
+	$(CXX) -shared -o $@ $(LEXOBJECTS)
 
 $(APP): $(OBJECTS) SciTE.rdef icon.rdef | $(BIN)
 	$(CXX) -o $@ $(OBJECTS) $(LDLIBS)
@@ -54,6 +67,7 @@ install: all
 	mkdir -p $(APPDIR) $(MENUDIR) /boot/home/config/non-packaged/bin
 	cp -a $(BIN)/. $(APPDIR)/
 	ln -sf $(APPDIR)/SciTE /boot/home/config/non-packaged/bin/SciTE
+	ln -sf $(APPDIR)/SciTE /boot/home/config/non-packaged/bin/scite
 	ln -sf $(APPDIR)/SciTE $(MENUDIR)/SciTE
 
 package: all
@@ -62,5 +76,5 @@ package: all
 clean:
 	rm -rf ../obj ../bin
 
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) $(LEXOBJECTS:.o=.d)
 .PHONY: all data install package clean

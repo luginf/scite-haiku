@@ -1,7 +1,7 @@
 # SciTE for Haiku
 
-[SciTE](https://www.scintilla.org/SciTE.html) 5.3.4 with a native Haiku user
-interface (Be API, no GTK or Qt).
+[SciTE](https://www.scintilla.org/SciTE.html) 5.7.0 (Scintilla 5.7.0, Lexilla 5.6.0) with a
+native Haiku user interface (Be API, no GTK or Qt).
 
 The icon is a vector redrawing of the SciTE ball (`haiku/icon.py`).
 
@@ -10,19 +10,21 @@ The icon is a vector redrawing of the SciTE ball (`haiku/icon.py`).
 Download the `.hpkg` of the [latest release](https://github.com/luginf/scite-haiku/releases/latest)
 (Haiku x86_64), open it and click Install, or:
 
-    pkgman install /path/to/scite-5.3.4-1-x86_64.hpkg
+    pkgman install /path/to/scite-5.7.0-1-x86_64.hpkg
 
-SciTE is then in the Deskbar, under Applications.
+SciTE is then in the Deskbar, under Applications, and on the command line:
+
+    scite notes.txt &      # or SciTE; each call opens its own window
 
 ## Build (on Haiku, x86_64)
 
-    pkgman install lexilla_devel
     make -C haiku              # bin/SciTE and its property files
     make -C haiku package      # out/scite-VERSION-1-x86_64.hpkg
-    make -C haiku install      # ~/config/non-packaged, Deskbar entry, `SciTE` command
+    make -C haiku install      # ~/config/non-packaged, Deskbar entry, `scite` command
 
 From a Linux host with an `ssh haiku` alias, `./sync.sh` copies the sources to
-the VM and builds there (`./sync.sh install` also installs).
+the VM and builds there (`./sync.sh install` also installs). Nothing else is needed than the compiler of
+Haiku: Scintilla, Lexilla and Lua are built from this repository.
 
 ## Tested in the VM
 
@@ -30,12 +32,12 @@ Tabs, syntax highlighting (Lexilla), autocompletion, open, save and save as,
 the "save changes?" question, copy, paste and undo, Replace All, Find and Mark
 All, Find in Files, incremental search, filter, Go To, Compile and Go with the
 output pane, stopping a command, a Lua startup script, HTML export, opening
-files sent by Tracker (refs), and the indentation, parameters and About dialogs.
+files sent by Tracker (refs), sessions restored at start, and the indentation, parameters and About dialogs.
 
 ## Present but not tested
 
 Anything that needs the mouse (context menu, clicking and closing tabs,
-dragging the split bar, dropping files), sessions and recent files, the RTF,
+dragging the split bar, dropping files), the recent files menu, the RTF,
 PDF, LaTeX and XML exports, SciTE Help, user defined tools and key bindings.
 
 Settings live in `~/config/settings/SciTE/` (`SciTEUser.properties`).
@@ -60,17 +62,21 @@ the same key. Exception: Command+Q quits; Control+Q comments a block.
 | Directory   | Origin |
 |-------------|--------|
 | `haiku/`    | the Haiku user interface (new) |
-| `src/`, `lua/` | SciTE 5.3.4 (`scite534.tgz`), a few `__HAIKU__` changes |
-| `scintilla/` | Scintilla 5.3.4 and its Haiku port (`scintillahaiku534.tgz`) |
-| `lexilla/`  | `LexillaAccess`; the lexers come from the `lexilla` package |
+| `src/`, `lua/` | SciTE 5.7.0 (`scite570.tgz`), a few `__HAIKU__` changes |
+| `scintilla/` | Scintilla 5.7.0, with a fork of its Haiku port 5.3.4 |
+| `lexilla/`  | Lexilla 5.6.0, built as `liblexilla.so` next to the program |
 | `doc/`      | SciTE documentation, installed next to the program |
 | `test/`     | scripts driving SciTE in the VM |
 
-Changes to the Scintilla Haiku port:
+`scintilla/haiku/` is a fork of the Haiku port of Scintilla by Andrea Anzani and
+Kacper Kasper (`scintillahaiku534.tgz`), maintained here for Scintilla 5.7.0.
+Like the Haiku interface, its changes were written with Claude Code:
 
 - notifications are delivered synchronously (they were posted as messages,
   which broke SciTE's tracking of modified documents);
 - translucent fills (selection) are no longer opaque black;
-- margins use the panel colour instead of the blue highlight colour.
+- margins use the panel colour instead of the blue highlight colour;
+- updated to the Scintilla 5.7.0 interfaces.
 
-Licences: see `License.txt` and `scintilla/License.txt`.
+Licences: see `License.txt`, `scintilla/License.txt`,
+`lexilla/License.txt` and `lua/COPYRIGHT`.

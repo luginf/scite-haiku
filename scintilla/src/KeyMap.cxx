@@ -6,8 +6,10 @@
 // The License.txt file describes the conditions under which this software may be distributed.
 
 #include <cstdlib>
+#include <cstdint>
 
 #include <stdexcept>
+#include <compare>
 #include <string_view>
 #include <vector>
 #include <map>

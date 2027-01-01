@@ -13,13 +13,16 @@
 #include <ctime>
 
 #include <stdexcept>
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <map>
 #include <set>
+#include <optional>
 #include <algorithm>
+#include <ranges>
 #include <memory>
 #include <chrono>
 #include <sstream>
@@ -43,27 +46,16 @@
 // The comparison and case changing functions here assume ASCII
 // or extended ASCII such as the normal Windows code page.
 
-static std::set<std::string> FilterFromString(const std::string &values) {
-	std::vector<std::string> vsFilter = StringSplit(values, ' ');
-	std::set<std::string> fs;
-	for (std::vector<std::string>::const_iterator it=vsFilter.begin(); it != vsFilter.end(); ++it) {
-		if (!it->empty())
-			fs.insert(*it);
-	}
-	return fs;
-}
-
 void ImportFilter::SetFilter(const std::string &sExcludes, const std::string &sIncludes) {
-	excludes = FilterFromString(sExcludes);
-	includes = FilterFromString(sIncludes);
+	excludes = SetFromString(sExcludes, ' ');
+	includes = SetFromString(sIncludes, ' ');
 }
 
 bool ImportFilter::IsValid(const std::string &name) const {
 	if (!includes.empty()) {
-		return includes.count(name) > 0;
-	} else {
-		return excludes.count(name) == 0;
+		return includes.contains(name);
 	}
+	return !excludes.contains(name);
 }
 
 bool PropSetFile::caseSensitiveFilenames = false;
@@ -97,7 +89,7 @@ void PropSetFile::SetLine(const char *keyVal, bool unescape) {
 		const ptrdiff_t lenKey = pKeyEnd - keyVal + 1;
 		const std::string_view key(keyVal, lenKey);
 		const std::string_view value(eqAt + 1, lenVal);
-		if (unescape && (key.find("\\") != std::string_view::npos)) {
+		if (unescape && (key.find('\\') != std::string_view::npos)) {
 			const std::string keyUnescaped = UnicodeUnEscape(key);
 			Set(keyUnescaped, value);
 		} else {
@@ -124,14 +116,12 @@ bool PropSetFile::Exists(std::string_view key) const {
 	const mapss::const_iterator keyPos = props.find(key);
 	if (keyPos != props.end()) {
 		return true;
-	} else {
-		if (superPS) {
-			// Failed here, so try in base property set
-			return superPS->Exists(key);
-		} else {
-			return false;
-		}
 	}
+	if (superPS) {
+		// Failed here, so try in base property set
+		return superPS->Exists(key);
+	}
+	return false;
 }
 
 std::string_view PropSetFile::Get(std::string_view key) const {
@@ -151,49 +141,26 @@ std::string PropSetFile::GetString(std::string_view key) const {
 	return std::string(Get(key));
 }
 
-static std::string ShellEscape(const char *toEscape) {
-	std::string str(toEscape);
-	for (ptrdiff_t i = str.length()-1; i >= 0; --i) {
-		switch (str[i]) {
-		case ' ':
-		case '|':
-		case '&':
-		case ',':
-		case '`':
-		case '"':
-		case ';':
-		case ':':
-		case '!':
-		case '^':
-		case '$':
-		case '{':
-		case '}':
-		case '(':
-		case ')':
-		case '[':
-		case ']':
-		case '=':
-		case '<':
-		case '>':
-		case '\\':
-		case '\'':
-			str.insert(i, "\\");
-			break;
-		default:
-			break;
-		}
+namespace {
+
+using OptArgument = std::optional<std::string_view>;
+
+OptArgument MatchCommand(std::string_view key, std::string_view command) {
+	if (key.starts_with(command)) {
+		return key.substr(command.length());
 	}
-	return str;
+	return {};
+}
+
 }
 
 std::string PropSetFile::Evaluate(std::string_view key) const {
 	if (key.find(' ') != std::string_view::npos) {
-		if (StartsWith(key, "escape ")) {
-			std::string val(Get(key.substr(7)));
-			std::string escaped = ShellEscape(val.c_str());
-			return escaped;
-		} else if (StartsWith(key, "= ")) {
-			const std::string sExpressions(key.substr(2));
+		if (OptArgument argEscape = MatchCommand(key, "escape ")) {
+			const std::string_view val = Get(argEscape.value());
+			return ShellEscape(val);
+		} else if (OptArgument argCompare = MatchCommand(key, "= ")) {
+			const std::string sExpressions(argCompare.value());
 			std::vector<std::string> parts = StringSplit(sExpressions, ';');
 			if (parts.size() > 1) {
 				bool equal = true;
@@ -204,14 +171,14 @@ std::string PropSetFile::Evaluate(std::string_view key) const {
 				}
 				return equal ? "1" : "0";
 			}
-		} else if (StartsWith(key, "star ")) {
-			const std::string sKeybase(key.substr(5));
+		} else if (OptArgument argStar = MatchCommand(key, "star ")) {
+			const std::string sKeybase(argStar.value());
 			// Create set of variables with values
 			mapss values;
 			// For this property set and all base sets
 			for (const PropSetFile *psf = this; psf; psf = psf->superPS) {
 				mapss::const_iterator it = psf->props.lower_bound(sKeybase);
-				while ((it != psf->props.end()) && (it->first.find(sKeybase) == 0)) {
+				while ((it != psf->props.end()) && (it->first.starts_with(sKeybase))) {
 					const mapss::iterator itDestination = values.find(it->first);
 					if (itDestination == values.end()) {
 						// Not present so add
@@ -226,21 +193,25 @@ std::string PropSetFile::Evaluate(std::string_view key) const {
 				combination += itV->second;
 			}
 			return combination;
-		} else if (StartsWith(key, "scale ")) {
-			const int scaleFactor = GetInt("ScaleFactor", 100);
-			std::string val(key.substr(6));
-			if (scaleFactor == 100) {
+		} else if (OptArgument argScale = MatchCommand(key, "scale ")) {
+			constexpr int divisor = 100;
+			const int scaleFactor = GetInt("ScaleFactor", divisor);
+			std::string val(argScale.value());
+			if (scaleFactor == divisor) {
 				return val;
-			} else {
-				const int value = IntegerFromString(val, 1);
-				return StdStringFromInteger(value * scaleFactor / 100);
 			}
+			const int value = IntegerFromString(val, 1);
+			return StdStringFromInteger(value * scaleFactor / divisor);
 		}
 	} else {
 		return std::string(Get(key));
 	}
 	return "";
 }
+
+namespace {
+
+constexpr int maxIterations = 200;
 
 // There is some inconsistency between GetExpanded("foo") and Expand("$(foo)").
 // A solution is to keep a stack of variables that have been expanded, so that
@@ -249,35 +220,40 @@ std::string PropSetFile::Evaluate(std::string_view key) const {
 
 struct VarChain {
 	VarChain() = default;
-	explicit VarChain(std::string_view var_, const VarChain *link_=nullptr) noexcept : var(var_), link(link_) {}
+	explicit VarChain(std::string_view var_, const VarChain *link_ = nullptr) noexcept : var(var_), link(link_) {}
 
-	bool contains(std::string_view testVar) const {
+	[[nodiscard]] bool contains(std::string_view testVar) const {
 		return (var == testVar)
-		       || (link && link->contains(testVar));
+			|| (link && link->contains(testVar));
 	}
 
 	const std::string_view var;
-	const VarChain *link=nullptr;
+	const VarChain *link = nullptr;
 };
 
-static int ExpandAllInPlace(const PropSetFile &props, std::string &withVars, int maxExpands, const VarChain &blankVars = VarChain()) {
+int ExpandAllInPlace(const PropSetFile &props, std::string &withVars, int maxExpands, const VarChain &blankVars = VarChain()) {
 	size_t varStart = withVars.find("$(");
 	while ((varStart != std::string::npos) && (maxExpands > 0)) {
-		const size_t varEnd = withVars.find(')', varStart+2);
+		const size_t varEnd = withVars.find(')', varStart + 2);
 		if (varEnd == std::string::npos) {
 			break;
 		}
 
 		// For consistency, when we see '$(ab$(cde))', expand the inner variable first,
 		// regardless whether there is actually a degenerate variable named 'ab$(cde'.
-		size_t innerVarStart = withVars.find("$(", varStart+2);
+		size_t innerVarStart = withVars.find("$(", varStart + 2);
 		while ((innerVarStart != std::string::npos) && (innerVarStart < varEnd)) {
 			varStart = innerVarStart;
-			innerVarStart = withVars.find("$(", varStart+2);
+			innerVarStart = withVars.find("$(", varStart + 2);
 		}
 
 		std::string var(withVars, varStart + 2, varEnd - (varStart + 2));
-		std::string val = props.Evaluate(var);
+		std::string val;
+		try {
+			val = props.Evaluate(var);
+		} catch (std::bad_optional_access &) {
+			// This can't actually happen but Coverity thinks it can.
+		}
 
 		if (blankVars.contains(var)) {
 			val.clear(); // treat blankVar as an empty string (e.g. to block self-reference)
@@ -287,7 +263,7 @@ static int ExpandAllInPlace(const PropSetFile &props, std::string &withVars, int
 			maxExpands = ExpandAllInPlace(props, val, maxExpands, VarChain(var, &blankVars));
 		}
 
-		withVars.erase(varStart, varEnd-varStart+1);
+		withVars.erase(varStart, varEnd - varStart + 1);
 		withVars.insert(varStart, val);
 
 		varStart = withVars.find("$(");
@@ -296,9 +272,11 @@ static int ExpandAllInPlace(const PropSetFile &props, std::string &withVars, int
 	return maxExpands;
 }
 
+}
+
 std::string PropSetFile::GetExpandedString(std::string_view key) const {
 	std::string val(Get(key));
-	ExpandAllInPlace(*this, val, 200, VarChain(key));
+	ExpandAllInPlace(*this, val, maxIterations, VarChain(key));
 	return val;
 }
 
@@ -320,76 +298,72 @@ long long PropSetFile::GetLongLong(std::string_view key, long long defaultValue)
 	return LongLongFromString(GetExpandedString(key), defaultValue);
 }
 
+namespace {
+
 /**
  * Get a line of input. If end of line escaped with '\\' then continue reading.
  */
-static bool GetFullLine(const char *&fpc, size_t &lenData, char *s, size_t len) noexcept {
-	bool continuation = true;
-	s[0] = '\0';
-	while ((len > 1) && lenData > 0) {
-		char ch = *fpc;
-		fpc++;
-		lenData--;
+void GetFullLine(std::string_view &data, std::string &lineBuffer) {
+	lineBuffer.clear();
+	while (!data.empty()) {
+		const char ch = data[0];
+		data.remove_prefix(1);
 		if ((ch == '\r') || (ch == '\n')) {
-			if (!continuation) {
-				if ((lenData > 0) && (ch == '\r') && ((*fpc) == '\n')) {
-					// munch the second half of a crlf
-					fpc++;
-					lenData--;
-				}
-				*s = '\0';
-				return true;
+			if ((ch == '\r') && data.starts_with('\n')) {
+				// munch the second half of a crlf
+				data.remove_prefix(1);
 			}
-		} else if ((ch == '\\') && (lenData > 0) && ((*fpc == '\r') || (*fpc == '\n'))) {
-			continuation = true;
-			if ((lenData > 1) && (((*fpc == '\r') && (*(fpc+1) == '\r')) || ((*fpc == '\n') && (*(fpc+1) == '\n'))))
-				continuation = false;
-			else if ((lenData > 2) && ((*fpc == '\r') && (*(fpc+1) == '\n') && (*(fpc+2) == '\n' || *(fpc+2) == '\r')))
-				continuation = false;
+			return;
+		} else if ((ch == '\\') && !data.empty() && ((data[0] == '\r') || (data[0] == '\n'))) {
+			const char next = data[0];
+			data.remove_prefix(1);
+			if ((next == '\r') && data.starts_with('\n')) {
+				data.remove_prefix(1);
+			}
 		} else {
-			continuation = false;
-			*s++ = ch;
-			*s = '\0';
-			len--;
+			lineBuffer.push_back(ch);
 		}
 	}
-	return false;
 }
 
-static constexpr bool IsSpaceOrTab(char ch) noexcept {
-	return (ch == ' ') || (ch == '\t');
+constexpr bool IsCommentLine(std::string_view line) noexcept {
+	while (!line.empty() && IsSpaceOrTab(line.front()))
+		line.remove_prefix(1);
+	return line.starts_with('#');
 }
 
-static bool IsCommentLine(const char *line) noexcept {
-	while (IsSpaceOrTab(*line)) ++line;
-	return (*line == '#');
-}
-
-static bool GenericPropertiesFile(const FilePath &filename) {
+bool GenericPropertiesFile(const FilePath &filename) {
 	std::string name = filename.BaseName().AsUTF8();
 	if (name == "abbrev" || name == "Embedded")
 		return true;
 	return name.find("SciTE") != std::string::npos;
 }
 
+constexpr int maxDepthImport = 20;
+
+}
+
 void PropSetFile::Import(const FilePath &filename, const FilePath &directoryForImports, const ImportFilter &filter,
 			 FilePathSet *imports, size_t depth) {
-	if (depth > 20)	// Possibly recursive import so give up to avoid crash
+	if (depth > maxDepthImport)	// Possibly recursive import so give up to avoid crash
 		return;
 	if (Read(filename, directoryForImports, filter, imports, depth)) {
-		if (imports && (std::find(imports->begin(), imports->end(), filename) == imports->end())) {
+		if (imports && (std::ranges::find(*imports, filename) == imports->end())) {
 			imports->push_back(filename);
 		}
 	}
 }
 
-PropSetFile::ReadLineState PropSetFile::ReadLine(const char *lineBuffer, ReadLineState rls, const FilePath &directoryForImports,
+PropSetFile::ReadLineState PropSetFile::ReadLine(const std::string &lineBuffer, ReadLineState rls, const FilePath &directoryForImports,
 		const ImportFilter &filter, FilePathSet *imports, size_t depth) {
+	if (lineBuffer.empty()) {
+		return rls;
+	}
 	if ((rls == ReadLineState::conditionFalse) && (!IsSpaceOrTab(lineBuffer[0])))    // If clause ends with first non-indented line
 		rls = ReadLineState::active;
-	if (isprefix(lineBuffer, "module ")) {
-		std::string module = lineBuffer + strlen("module") + 1;
-		if (module.empty() || filter.IsValid(module)) {
+	if (lineBuffer.starts_with("module ")) {
+		std::string moduleName = lineBuffer.substr(strlen("module") + 1);
+		if (moduleName.empty() || filter.IsValid(moduleName)) {
 			rls = ReadLineState::active;
 		} else {
 			rls = ReadLineState::excludedModule;
@@ -399,25 +373,26 @@ PropSetFile::ReadLineState PropSetFile::ReadLine(const char *lineBuffer, ReadLin
 	if (rls != ReadLineState::active) {
 		return rls;
 	}
-	if (isprefix(lineBuffer, "if ")) {
-		const char *expr = lineBuffer + strlen("if") + 1;
+	if (lineBuffer.starts_with("if ")) {
+		std::string_view expr = lineBuffer;
+		expr.remove_prefix(strlen("if") + 1);
 		std::string value = Expand(expr);
-		if (value == "0" || value == "") {
+		if (value == "0" || value.empty()) {
 			rls = ReadLineState::conditionFalse;
 		} else if (value == "1") {
 			rls = ReadLineState::active;
 		} else {
 			rls = (GetInt(value) != 0) ? ReadLineState::active : ReadLineState::conditionFalse;
 		}
-	} else if (superPS && isprefix(lineBuffer, "match ")) {
+	} else if (superPS && lineBuffer.starts_with("match ")) {
 		// Don't match on stand-alone property sets like localiser
-		const std::string pattern = lineBuffer + strlen("match") + 1;
+		const std::string pattern = lineBuffer.substr(strlen("match") + 1);
 		const std::string relPath(Get("RelativePath"));
 		const bool matches = PathMatch(pattern, relPath);
 		rls = matches ? ReadLineState::active : ReadLineState::conditionFalse;
-	} else if (isprefix(lineBuffer, "import ")) {
+	} else if (lineBuffer.starts_with("import ")) {
 		if (directoryForImports.IsSet()) {
-			std::string importName(lineBuffer + strlen("import") + 1);
+			std::string importName = lineBuffer.substr(strlen("import") + 1);
 			if (importName == "*") {
 				// Import all .properties files in this directory except for system properties
 				FilePathSet directories;
@@ -438,38 +413,38 @@ PropSetFile::ReadLineState PropSetFile::ReadLine(const char *lineBuffer, ReadLin
 			}
 		}
 	} else if (!IsCommentLine(lineBuffer)) {
-		SetLine(lineBuffer, true);
+		SetLine(lineBuffer.c_str(), true);
 	}
 	return rls;
 }
 
-void PropSetFile::ReadFromMemory(const char *data, size_t len, const FilePath &directoryForImports,
+void PropSetFile::ReadFromMemory(std::string_view data, const FilePath &directoryForImports,
 				 const ImportFilter &filter, FilePathSet *imports, size_t depth) {
-	const char *pd = data;
-	std::vector<char> lineBuffer(len+1);	// +1 for NUL
+	std::string lineBuffer;
 	ReadLineState rls = ReadLineState::active;
-	while (len > 0) {
-		GetFullLine(pd, len, &lineBuffer[0], lineBuffer.size());
+	while (!data.empty()) {
+		GetFullLine(data, lineBuffer);
 		if (lowerKeys) {
-			for (int i=0; lineBuffer[i] && (lineBuffer[i] != '='); i++) {
-				lineBuffer[i] = MakeLowerCase(lineBuffer[i]);
+			for (char &ch : lineBuffer) {
+				if (ch == '=')
+					break;
+				ch = MakeLowerCase(ch);
 			}
 		}
-		rls = ReadLine(&lineBuffer[0], rls, directoryForImports, filter, imports, depth);
+		rls = ReadLine(lineBuffer, rls, directoryForImports, filter, imports, depth);
 	}
 }
 
 bool PropSetFile::Read(const FilePath &filename, const FilePath &directoryForImports,
 		       const ImportFilter &filter, FilePathSet *imports, size_t depth) {
 	const std::string propsData = filename.Read();
-	const size_t lenFile = propsData.size();
-	if (lenFile > 0) {
-		std::string_view data(propsData.c_str(), lenFile);
+	if (!propsData.empty()) {
+		std::string_view data(propsData);
 		const std::string_view svUtf8BOM(UTF8BOM);
-		if (StartsWith(data, svUtf8BOM)) {
+		if (data.starts_with(svUtf8BOM)) {
 			data.remove_prefix(svUtf8BOM.length());
 		}
-		ReadFromMemory(data.data(), data.length(), directoryForImports, filter, imports, depth);
+		ReadFromMemory(data, directoryForImports, filter, imports, depth);
 		return true;
 	}
 	return false;
@@ -480,10 +455,8 @@ namespace {
 bool StringEqual(std::string_view a, std::string_view b, bool caseSensitive) noexcept {
 	if (caseSensitive) {
 		return a == b;
-	} else {
-		return EqualCaseInsensitive(a, b);
 	}
-	return true;
+	return EqualCaseInsensitive(a, b);
 }
 
 // Match file names to patterns allowing for '*' and '?'.
@@ -537,11 +510,11 @@ bool MatchWildSet(std::string_view patternSet, std::string_view text, bool caseS
 
 }
 
-std::string_view PropSetFile::GetWildUsingStart(const PropSetFile &psStart, std::string_view keybase, std::string_view filename) {
+std::string_view PropSetFile::GetWildUsingStart(const PropSetFile &psStart, std::string_view keybase, std::string_view filename) const {
 	const PropSetFile *psf = this;
 	while (psf) {
 		mapss::const_iterator it = psf->props.lower_bound(keybase);
-		while ((it != psf->props.end()) && StartsWith(it->first, keybase)) {
+		while ((it != psf->props.end()) && it->first.starts_with(keybase)) {
 			if (it->first == keybase) {
 				return it->second;
 			}
@@ -550,7 +523,7 @@ std::string_view PropSetFile::GetWildUsingStart(const PropSetFile &psStart, std:
 			std::string key;	// keyFile may point into key so key lifetime must cover keyFile
 			std::string_view keyFile = orgkeyfile;
 
-			if (StartsWith(orgkeyfile, "$(")) {
+			if (orgkeyfile.starts_with("$(")) {
 				// $(X) is a variable so extract X and find its value
 				const size_t endVar = orgkeyfile.find_first_of(')');
 				if (endVar != std::string_view::npos) {
@@ -572,17 +545,17 @@ std::string_view PropSetFile::GetWildUsingStart(const PropSetFile &psStart, std:
 	return "";
 }
 
-std::string_view PropSetFile::GetWild(std::string_view keybase, std::string_view filename) {
+std::string_view PropSetFile::GetWild(std::string_view keybase, std::string_view filename) const {
 	return GetWildUsingStart(*this, keybase, filename);
 }
 
 // GetNewExpandString does not use Expand as it has to use GetWild with the filename for each
 // variable reference found.
 
-std::string PropSetFile::GetNewExpandString(std::string_view keybase, std::string_view filename) {
+std::string PropSetFile::GetNewExpandString(std::string_view keybase, std::string_view filename) const {
 	std::string withVars(GetWild(keybase, filename));
 	size_t varStart = withVars.find("$(");
-	int maxExpands = 1000;	// Avoid infinite expansion of recursive definitions
+	int maxExpands = maxIterations;	// Avoid infinite expansion of recursive definitions
 	while ((varStart != std::string::npos) && (maxExpands > 0)) {
 		const size_t varEnd = withVars.find(')', varStart+2);
 		if (varEnd == std::string::npos) {
@@ -609,9 +582,8 @@ bool PropSetFile::GetFirst(const char *&key, const char *&val) const {
 		key = it->first.c_str();
 		val = it->second.c_str();
 		return true;
-	} else {
-		return false;
 	}
+	return false;
 }
 
 /**
@@ -631,8 +603,6 @@ bool PropSetFile::GetNext(const char *&key, const char *&val) const {
 }
 
 bool IsPropertiesFile(const FilePath &filename) {
-	FilePath ext = filename.Extension();
-	if (EqualCaseInsensitive(ext.AsUTF8().c_str(), extensionProperties + 1))
-		return true;
-	return false;
+	const FilePath ext = filename.Extension();
+	return EqualCaseInsensitive(ext.AsUTF8(), extensionProperties + 1);
 }

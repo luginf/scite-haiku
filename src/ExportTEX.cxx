@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <ctime>
 
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
@@ -28,11 +29,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
-#include "ILexer.h"
-
 #include "ScintillaTypes.h"
 #include "ScintillaCall.h"
-
+#include "ILexer.h"
 #include "GUI.h"
 #include "ScintillaWindow.h"
 
@@ -53,7 +52,9 @@
 
 //---------- Save to TeX ----------
 
-static char *getTexRGB(char *texcolor, size_t count, const char *stylecolor) noexcept {
+namespace {
+
+char *getTexRGB(char *texcolor, size_t count, const char *stylecolor) noexcept {
 	//texcolor[rgb]{0,0.5,0}{....}
 	const double rf = IntFromHexByte(stylecolor + 1) / 256.0;
 	const double gf = IntFromHexByte(stylecolor + 3) / 256.0;
@@ -67,7 +68,7 @@ static char *getTexRGB(char *texcolor, size_t count, const char *stylecolor) noe
 }
 
 #define CHARZ ('z' - 'b')
-static char *texStyle(int style) noexcept {
+char *texStyle(int style) noexcept {
 	static char buf[10];
 	int i = 0;
 	do {
@@ -78,7 +79,7 @@ static char *texStyle(int style) noexcept {
 	return buf;
 }
 
-static void defineTexStyle(const StyleDefinition &style, FILE *fp, int istyle) {
+void defineTexStyle(const StyleDefinition &style, FILE *fp, int istyle) {
 	int closing_brackets = 2;
 	char rgb[200] = "";
 	fprintf(fp, "\\newcommand{\\scite%s}[1]{\\noindent{\\ttfamily{", texStyle(istyle));
@@ -90,11 +91,11 @@ static void defineTexStyle(const StyleDefinition &style, FILE *fp, int istyle) {
 		fputs("\\textbf{", fp);
 		closing_brackets++;
 	}
-	if (style.fore.length()) {
+	if (!style.fore.empty()) {
 		fprintf(fp, "\\textcolor[rgb]{%s}{", getTexRGB(rgb, std::size(rgb), style.fore.c_str()));
 		closing_brackets++;
 	}
-	if (style.back.length()) {
+	if (!style.back.empty()) {
 		fprintf(fp, "\\colorbox[rgb]{%s}{", getTexRGB(rgb, std::size(rgb), style.back.c_str()));
 		closing_brackets++;
 	}
@@ -103,6 +104,8 @@ static void defineTexStyle(const StyleDefinition &style, FILE *fp, int istyle) {
 		fputc('}', fp);
 	}
 	fputc('\n', fp);
+}
+
 }
 
 void SciTEBase::SaveToTEX(const FilePath &saveName) {

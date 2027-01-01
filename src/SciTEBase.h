@@ -15,7 +15,8 @@ extern const GUI::gui_char propGlobalFileName[];
 extern const GUI::gui_char propAbbrevFileName[];
 
 constexpr int IntFromTwoShorts(short a, short b) noexcept {
-	return (a) | ((b) << 16);
+	constexpr short shortBits = 16;
+	return a | (b << shortBits);
 }
 
 /**
@@ -41,12 +42,23 @@ struct SelectedRange {
 	}
 };
 
+// Store the scroll position as a document line + first visible sub-line within that line.
+// This allows more stable restoration of viewed text with wrapping.
+struct ScrollDocWithOffset {
+	Scintilla::Line lineDoc = 0;
+	Scintilla::Line subLine = 0;
+};
+
 struct FilePosition {
 	SelectedRange selection;
-	SA::Line scrollPosition = 0;
+	ScrollDocWithOffset scrollPosition;
+	std::string selectionDetails;
 	FilePosition() = default;
-	FilePosition(SelectedRange selection_, SA::Line scrollPosition_) noexcept :
+	FilePosition(SelectedRange selection_, ScrollDocWithOffset scrollPosition_) noexcept :
 		selection(selection_), scrollPosition(scrollPosition_) {
+	}
+	FilePosition(SelectedRange selection_, ScrollDocWithOffset scrollPosition_, std::string_view details) :
+		selection(selection_), scrollPosition(scrollPosition_), selectionDetails(details) {
 	}
 };
 
@@ -68,6 +80,7 @@ public:
 	RecentFile file;
 	std::vector<SA::Line> foldState;
 	std::vector<SA::Line> bookmarks;
+	bool readOnly = false;
 };
 
 class Session {
@@ -78,14 +91,11 @@ public:
 
 struct FileWorker;
 
-// Scintilla documents can only be released by calling a method on a Scintilla
-// instance so store a Scintilla instance in the release functor
 struct BufferDocReleaser {
-	GUI::ScintillaWindow *pSci = nullptr;	// Non-owning
-	void operator()(void *pDoc) noexcept;
+	void operator()(SA::IDocumentEditable *pDoc) noexcept;
 };
 
-using BufferDoc = std::unique_ptr<void, BufferDocReleaser>;
+using BufferDoc = std::unique_ptr<SA::IDocumentEditable, BufferDocReleaser>;
 
 class Buffer {
 public:
@@ -111,30 +121,31 @@ public:
 
 	void Init();
 
-	void SetTimeFromFile();
+	void SetTimeFromFile() noexcept;
 
 	void DocumentModified() noexcept;
-	bool NeedsSave(int delayBeforeSave) const noexcept;
+	void WantReload() noexcept;
+	[[nodiscard]] bool NeedsSave(int delayBeforeSave) const noexcept;
 
 	void CompleteLoading() noexcept;
-	void CompleteStoring();
-	void AbandonAutomaticSave();
+	void CompleteStoring() noexcept;
+	void AbandonAutomaticSave() const noexcept;
 
-	bool ShouldNotSave() const noexcept {
+	[[nodiscard]] bool ShouldNotSave() const noexcept {
 		return lifeState != LifeState::opened;
 	}
 
 	void ScheduleFinishSave() noexcept;
 	bool FinishSave() noexcept;
 
-	void CancelLoad();
+	void CancelLoad() noexcept;
 };
 
 struct BackgroundActivities {
-	int loaders;
-	int storers;
-	size_t totalWork;
-	size_t totalProgress;
+	int loaders = 0;
+	int storers = 0;
+	size_t totalWork = 0;
+	size_t totalProgress = 0;
 	GUI::gui_string fileNameLast;
 };
 
@@ -153,30 +164,30 @@ public:
 	bool initialised;
 
 	BufferList();
-	BufferIndex size() const noexcept;
+	[[nodiscard]] BufferIndex size() const noexcept;
 	void Allocate(BufferIndex maxSize);
 	BufferIndex Add();
 	BufferIndex GetDocumentByWorker(const FileWorker *pFileWorker) const noexcept;
 	BufferIndex GetDocumentByName(const FilePath &filename, bool excludeCurrent=false) const noexcept;
 	void RemoveInvisible(BufferIndex index);
 	void RemoveCurrent();
-	BufferIndex Current() const noexcept;
-	Buffer *CurrentBuffer() noexcept;
-	const Buffer *CurrentBufferConst() const noexcept;
+	[[nodiscard]] BufferIndex Current() const noexcept;
+	[[nodiscard]] Buffer *CurrentBuffer() noexcept;
+	[[nodiscard]] const Buffer *CurrentBufferConst() const noexcept;
 	void SetCurrent(BufferIndex index) noexcept;
-	BufferIndex StackNext();
-	BufferIndex StackPrev();
+	BufferIndex StackNext() noexcept;
+	BufferIndex StackPrev() noexcept;
 	void CommitStackSelection();
-	void MoveToStackTop(BufferIndex index);
-	void ShiftTo(BufferIndex indexFrom, BufferIndex indexTo);
+	void MoveToStackTop(BufferIndex index) noexcept;
+	void ShiftTo(BufferIndex indexFrom, BufferIndex indexTo) noexcept;
 	void Swap(BufferIndex indexA, BufferIndex indexB);
-	bool SingleBuffer() const noexcept;
-	BackgroundActivities CountBackgroundActivities() const;
-	bool SavingInBackground() const;
-	bool GetVisible(BufferIndex index) const noexcept;
+	[[nodiscard]] bool SingleBuffer() const noexcept;
+	[[nodiscard]] BackgroundActivities CountBackgroundActivities() const;
+	[[nodiscard]] bool SavingInBackground() const noexcept;
+	[[nodiscard]] bool GetVisible(BufferIndex index) const noexcept;
 	void SetVisible(BufferIndex index, bool visible);
 private:
-	void PopStack();
+	void PopStack() noexcept;
 };
 
 // class to hold user defined keyboard short cuts
@@ -219,13 +230,17 @@ enum class IndentationStatus {
 	keyWordStart	// Keywords that cause indentation
 };
 
-struct StyleAndWords {
-	int styleNumber;
-	std::string words;
-	StyleAndWords() noexcept : styleNumber(0) {
-	}
-	bool IsEmpty() const noexcept { return words.length() == 0; }
-	bool IsSingleChar() const noexcept { return words.length() == 1; }
+class StyleAndWords {
+	int styleNumber = 0;
+	std::set<std::string> words;
+public:
+	StyleAndWords();
+	explicit StyleAndWords(const std::string &definition);
+	[[nodiscard]] bool IsEmpty() const noexcept;
+	[[nodiscard]] bool IsSingleChar() const noexcept;
+	[[nodiscard]] bool IsCharacter(char ch) const noexcept;
+	[[nodiscard]] int Style() const noexcept;
+	[[nodiscard]] bool Includes(const std::string &value) const;
 };
 
 struct CurrentWordHighlight {
@@ -234,26 +249,17 @@ struct CurrentWordHighlight {
 		delay,              // Delay before to highlight the word at the caret.
 		delayJustEnded,     // Delay has just ended. This state allows to ignore next HighlightCurrentWord (UpdateUI and SC_UPDATE_CONTENT for setting indicators).
 		delayAlreadyElapsed // Delay has already elapsed, word at the caret and occurrences are (or have to be) highlighted.
-	} statesOfDelay;
-	bool isEnabled;
-	bool textHasChanged;
+	} statesOfDelay = StatesOfDelay::noDelay;
+	bool isEnabled = false;
 	GUI::ElapsedTime elapsedTimes;
-	bool isOnlyWithSameStyle;
-
-	CurrentWordHighlight() {
-		statesOfDelay = StatesOfDelay::noDelay;
-		isEnabled = false;
-		textHasChanged = false;
-		isOnlyWithSameStyle = false;
-	}
+	bool isOnlyWithSameStyle = false;
 };
 
 class Localization : public PropSetFile, public ILocalize {
 	std::string missing;
 public:
-	bool read;
-	Localization() : PropSetFile(true), read(false) {
-	}
+	bool read = false;
+	Localization() : PropSetFile(true) {}
 	// Deleted so Localization objects can not be copied.
 	Localization(const Localization &) = delete;
 	Localization(Localization &&) = delete;
@@ -270,11 +276,9 @@ class IEditorConfig;
 struct SCNotification;
 
 struct SystemAppearance {
-	bool dark;
-	bool highContrast;
-	bool operator==(const SystemAppearance &other) const noexcept {
-		return dark == other.dark && highContrast == other.highContrast;
-	}
+	bool dark = false;
+	bool highContrast = false;
+	constexpr bool operator==(const SystemAppearance &other) const noexcept = default;
 };
 
 // Titles appear different in menus and tabs
@@ -293,6 +297,19 @@ enum class GrepFlags {
 constexpr GrepFlags operator|(GrepFlags a, GrepFlags b) noexcept {
 	return static_cast<GrepFlags>(static_cast<int>(a) | static_cast<int>(b));
 }
+
+class UndoBlock {
+	Scintilla::ScintillaCall &sci;
+	bool began = false;
+public:
+	explicit UndoBlock(Scintilla::ScintillaCall &sci_, bool groupNeeded=true);
+	// Deleted so UndoBlock objects can not be copied.
+	UndoBlock(const UndoBlock &) = delete;
+	UndoBlock(UndoBlock &&) = delete;
+	UndoBlock &operator=(const UndoBlock &) = delete;
+	UndoBlock &operator=(UndoBlock &&) = delete;
+	~UndoBlock() noexcept;
+};
 
 class SciTEBase : public ExtensionAPI, public Searcher, public WorkerListener {
 protected:
@@ -326,6 +343,7 @@ protected:
 	std::string abbrevInsert;
 
 	enum { languageCmdID = IDM_LANGUAGE };
+	static constexpr int maxLanguages = 100;
 	std::vector<LanguageMenuItem> languageMenu;
 
 	// an array of short cut items that are defined by the user in the properties file.
@@ -340,7 +358,6 @@ protected:
 	StringList apis;
 	std::string apisFileNames;
 	std::string functionDefinition;
-	BufferDocReleaser docReleaser;
 
 	int diagnosticStyleStart;
 	enum { diagnosticStyles=4};
@@ -372,6 +389,7 @@ protected:
 	GUI::Window wStatusBar;
 	GUI::Window wTabBar;
 	GUI::Menu popup;
+	int contextSelection = -1;
 	bool tbVisible;
 	bool tabVisible;
 	bool tabHideOne; // Hide tab bar if one buffer is opened only
@@ -442,8 +460,8 @@ protected:
 	std::string wordCharacters;
 	std::string whitespaceCharacters;
 	SA::Position startCalltipWord;
-	int currentCallTip;
-	int maxCallTips;
+	ptrdiff_t currentCallTip;
+	ptrdiff_t maxCallTips;
 	std::string currentCallTipWord;
 	SA::Position lastPosCallTip;
 
@@ -490,12 +508,12 @@ protected:
 
 	std::unique_ptr<IEditorConfig> editorConfig;
 
-	enum { bufferMax = IDM_IMPORT - IDM_BUFFER };
+	static constexpr BufferIndex bufferMax = IDM_IMPORT - IDM_BUFFER;
 	BufferList buffers;
 
 	// Handle buffers
-	void *GetDocumentAt(BufferIndex index);
-	void SwitchDocumentAt(BufferIndex index, void *pdoc);
+	SA::IDocumentEditable *GetDocumentAt(BufferIndex index);
+	void SwitchDocumentAt(BufferIndex index, SA::IDocumentEditable *pdoc);
 	void SaveFolds(std::vector<SA::Line> &folds);
 	void RestoreFolds(const std::vector<SA::Line> &folds);
 	void UpdateBuffersCurrent();
@@ -534,11 +552,11 @@ protected:
 	virtual SystemAppearance CurrentAppearance() const noexcept;
 	void CheckAppearanceChanged();
 	void SetPaneFocus(bool editPane) noexcept;
-	GUI::ScintillaWindow &PaneFocused();
-	GUI::ScintillaWindow &PaneSource(int destination);
+	GUI::ScintillaWindow &PaneFocused() noexcept;
+	GUI::ScintillaWindow &PaneSource(int destination) noexcept;
 	intptr_t CallFocusedElseDefault(int defaultValue, SA::Message msg, uintptr_t wParam = 0, intptr_t lParam = 0);
 	void CallChildren(SA::Message msg, uintptr_t wParam = 0, intptr_t lParam = 0);
-	std::string GetTranslationToAbout(const char *const propname, bool retainIfNotFound = true);
+	std::string GetTranslationToAbout(std::string_view propname, bool retainIfNotFound = true);
 	SA::Position LengthDocument();
 	SA::Position GetCaretInLine();
 	std::string GetLine(SA::Line line);
@@ -570,13 +588,12 @@ protected:
 	void New();
 	void RestoreState(const Buffer &buffer, bool restoreBookmarks);
 	void Close(bool updateUI = true, bool loadingSession = false, bool makingRoomForNew = false);
-	static bool Exists(const GUI::gui_char *dir, const GUI::gui_char *path, FilePath *resultPath);
 	void DiscoverEOLSetting();
 	void DiscoverIndentSetting();
 	std::string DiscoverLanguage();
 	void OpenCurrentFile(long long fileSize, bool suppressMessage, bool asynchronous);
 	virtual void OpenUriList(const char *) {}
-	virtual bool OpenDialog(const FilePath &directory, const GUI::gui_char *filesFilter) = 0;
+	virtual bool OpenDialog(const FilePath &directory, const GUI::gui_string &filesFilter) = 0;
 	virtual bool SaveAsDialog() = 0;
 	virtual void LoadSessionDialog() {}
 	virtual void SaveSessionDialog() {}
@@ -595,7 +612,7 @@ protected:
 	void PerformDeferredTasks();
 	enum class OpenCompletion { synchronous, completeCurrent, completeSwitch };
 	void CompleteOpen(OpenCompletion oc);
-	virtual bool PreOpenCheck(const GUI::gui_char *file);
+	virtual bool PreOpenCheck(const GUI::gui_string &file);
 	bool Open(const FilePath &file, OpenFlags of = ofNone);
 	bool OpenSelected();
 	void Revert();
@@ -614,7 +631,7 @@ protected:
 	SaveResult SaveIfUnsureAll();
 	SaveResult SaveIfUnsureForBuilt();
 	bool SaveIfNotOpen(const FilePath &destFile, bool fixCase);
-	void AbandonAutomaticSave();
+	void AbandonAutomaticSave() const noexcept;
 	virtual bool Save(SaveFlags sf = sfProgressVisible);
 	void SaveAs(const GUI::gui_char *file, bool fixCase);
 	virtual void SaveACopy() = 0;
@@ -653,10 +670,11 @@ protected:
 	SA::Span GetSelection();
 	SelectedRange GetSelectedRange();
 	void SetSelection(SA::Position anchor, SA::Position currentPos);
-	std::string GetCTag();
+	static std::string GetCTag(GUI::ScintillaWindow *pw);
+	static void DropSelectionAt(GUI::ScintillaWindow &win, int selection);
 	virtual std::string GetRangeInUIEncoding(GUI::ScintillaWindow &win, SA::Span span);
 	static std::string GetLine(GUI::ScintillaWindow &win, SA::Line line);
-	void RangeExtend(GUI::ScintillaWindow &wCurrent, SA::Span &range,
+	void RangeExtend(GUI::ScintillaWindow &wCurrent, SA::Span &span,
 			 bool (SciTEBase::*ischarforsel)(char ch));
 	std::string RangeExtendAndGrab(GUI::ScintillaWindow &wCurrent, SA::Span &span,
 				       bool (SciTEBase::*ischarforsel)(char ch), bool stripEol = true);
@@ -670,12 +688,13 @@ protected:
 	virtual std::string EncodeString(const std::string &s);
 	virtual void Find() = 0;
 	enum class MessageBoxChoice {
+		invalid = -1,
 		ok,
 		cancel,
 		yes,
 		no
 	};
-	typedef int MessageBoxStyle;
+	using MessageBoxStyle = int;
 	enum {
 		// Same as Win32 MB_*
 		mbsOK = 0,
@@ -688,7 +707,7 @@ protected:
 	void FailedSaveMessageBox(const FilePath &filePathSaving);
 	virtual void FindMessageBox(const std::string &msg, const std::string *findItem = nullptr) = 0;
 	bool FindReplaceAdvanced() const;
-	SA::Position FindInTarget(const std::string &findWhatText, SA::Span range);
+	SA::Position FindInTarget(const std::string &findWhatText, SA::Span range, bool notEmptyAtStartRegEx);
 	// Implement Searcher
 	void SetFindText(std::string_view sFind) override;
 	void SetFind(std::string_view sFind) override;
@@ -702,7 +721,7 @@ protected:
 	virtual void FindIncrement() = 0;
 	int IncrementSearchMode();
 	virtual void Filter() = 0;
-	virtual bool FilterShowing() { return false; }
+	virtual bool FilterShowing() noexcept { return false; }
 	int FilterSearch();
 	virtual void FindInFiles() = 0;
 	virtual void Replace() = 0;
@@ -713,7 +732,7 @@ protected:
 	void SetFindInFilesOptions();
 	void UIClosed() override;
 	void UIHasFocus() override;
-	virtual void DestroyFindReplace() = 0;
+	virtual void DestroyFindReplace() noexcept = 0;
 	virtual void GoLineDialog() = 0;
 	virtual void AbbrevDialog() = 0;
 	virtual void TabSizeDialog() = 0;
@@ -721,22 +740,19 @@ protected:
 	virtual void ParamGrab() = 0;
 	virtual bool ParametersDialog(bool modal) = 0;
 	bool HandleXml(char ch);
-	static std::string FindOpenXmlTag(const char sel[], SA::Position nSize);
 	void GoMatchingBrace(bool select);
 	void GoMatchingPreprocCond(int direction, bool select);
 	virtual void FindReplace(bool replace) = 0;
-	void OutputAppendString(const char *s, SA::Position len = -1);
-	virtual void OutputAppendStringSynchronised(const char *s, SA::Position len = -1);
+	virtual void OutputAppendStringSynchronised(std::string_view s);
 	virtual void Execute();
 	virtual void StopExecute() = 0;
 	void ShowMessages(SA::Line line);
 	void GoMessage(int dir);
 	virtual bool StartCallTip();
-	std::string GetNearestWords(const char *wordStart, size_t searchLen,
-				    const char *separators, bool ignoreCase=false, bool exactLen=false);
+	StringVector GetNearestWords(std::string_view word,
+				    std::string_view separators, bool ignoreCase=false, bool exactLen=false);
 	virtual void FillFunctionDefinition(SA::Position pos = -1);
 	void ContinueCallTip();
-	std::string EliminateDuplicateWords(const std::string &words);
 	virtual bool StartAutoComplete();
 	virtual bool StartAutoCompleteWord(bool onlyOneWord);
 	virtual bool StartExpandAbbreviation();
@@ -762,7 +778,7 @@ protected:
 	SA::Position GetLineLength(SA::Line line);
 	SA::Line GetCurrentLineNumber();
 	SA::Position GetCurrentColumnNumber();
-	SA::Line GetCurrentScrollPosition();
+	ScrollDocWithOffset GetCurrentScrollPosition();
 	virtual void AddCommand(std::string_view cmd, std::string_view dir,
 				JobSubsystem jobType, std::string_view input = "",
 				int flags = 0);
@@ -807,7 +823,6 @@ protected:
 	void BookmarkToggle(SA::Line lineno = -1);
 	void BookmarkNext(bool forwardScan = true, bool select = false);
 	void BookmarkSelectAll();
-	void SetOutputVisibility(bool show);
 	virtual void ShowOutputOnMainThread();
 	void ToggleOutputVisible();
 	virtual void SizeContentWindows() = 0;
@@ -815,14 +830,14 @@ protected:
 
 	virtual void SetMenuItem(int menuNumber, int position, int itemID,
 				 const GUI::gui_char *text, const GUI::gui_char *mnemonic = nullptr) = 0;
-	virtual void RedrawMenu() {}
-	virtual void DestroyMenuItem(int menuNumber, int itemID) = 0;
+	virtual void RedrawMenu() noexcept {}
+	virtual void DestroyMenuItem(int menuNumber, int itemID) noexcept = 0;
 	virtual void CheckAMenuItem(int wIDCheckItem, bool val) = 0;
 	virtual void EnableAMenuItem(int wIDCheckItem, bool val) = 0;
 	virtual void CheckMenusClipboard();
 	virtual void CheckMenus();
 	virtual void AddToPopUp(const char *label, int cmd = 0, bool enabled = true) = 0;
-	void ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::Window wCmd);
+	void ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::Point ptClient, const GUI::Window &wCmd);
 
 	void DeleteFileStackMenu();
 	void SetFileStackMenu();
@@ -830,14 +845,14 @@ protected:
 	void AddFileToStack(const RecentFile &file);
 	void RemoveFileFromStack(const FilePath &file);
 	FilePosition GetFilePosition();
-	void DisplayAround(const FilePosition &rf);
+	void DisplayAround(const FilePosition &fp);
 	void StackMenu(int pos);
 	void StackMenuNext();
 	void StackMenuPrev();
 
 	void RemoveToolsMenu();
 	void SetMenuItemLocalised(int menuNumber, int position, int itemID,
-				  const char *text, const char *mnemonic);
+				  std::string_view text, std::string_view mnemonic);
 	bool ToolIsImmediate(int item);
 	void SetToolsMenu();
 	JobSubsystem SubsystemType(const char *cmd);
@@ -850,8 +865,10 @@ protected:
 	void ImportMenu(int pos);
 	void SetLanguageMenu();
 	void SetPropertiesInitial();
-	GUI::gui_string LocaliseMessage(const char *s,
-					const GUI::gui_char *param0 = nullptr, const GUI::gui_char *param1 = nullptr, const GUI::gui_char *param2 = nullptr);
+	GUI::gui_string LocaliseMessage(std::string_view s,
+		std::optional<GUI::gui_string_view> param0={},
+		std::optional<GUI::gui_string_view> param1={},
+		std::optional<GUI::gui_string_view> param2={});
 	virtual void ReadLocalization();
 	std::string GetFileNameProperty(const char *name);
 	virtual void ReadPropertiesInitial();
@@ -860,7 +877,6 @@ protected:
 	StyleAndWords GetStyleAndWords(const char *base);
 	std::string ExtensionFileName() const;
 	void SetElementColour(SA::Element element, const char *key);
-	static const char *GetNextPropItem(const char *pStart, char *pPropItem, size_t maxLen) noexcept;
 	void ForwardPropertyToEditor(const char *key);
 	struct MarkerAppearance {
 		SA::ColourAlpha fore;
@@ -885,20 +901,20 @@ protected:
 
 	void CheckReload();
 	void Activate(bool activeApp);
-	GUI::Rectangle GetClientRectangle();
-	void Redraw();
-	int NormaliseSplit(int splitPos);
+	GUI::Rectangle GetClientRectangle() const noexcept;
+	void Redraw() noexcept;
+	int NormaliseSplit(int splitPos) noexcept;
 	void MoveSplit(GUI::Point ptNewDrag);
 
 	virtual void TimerStart(int mask);
-	virtual void TimerEnd(int mask);
+	virtual void TimerEnd(int mask) noexcept;
 	void OnTimer();
 	virtual void SetIdler(bool on);
 	void OnIdle();
 
 	void SetHomeProperties();
 	void UIAvailable();
-	void PerformOne(char *action);
+	void PerformOne(std::string_view action);
 	void StartRecordMacro();
 	void StopRecordMacro();
 	void StartPlayMacro();
@@ -907,8 +923,8 @@ protected:
 	void AskMacroList();
 	bool StartMacroList(const char *words);
 	void ContinueMacroList(const char *stext);
-	bool ProcessCommandLine(const GUI::gui_string &args, int phase);
-	virtual bool IsStdinBlocked();
+	bool ProcessCommandLine(const std::vector<GUI::gui_string> &args, int phase);
+	virtual bool IsStdinBlocked() noexcept;
 	void OpenFromStdin(bool UseOutputPane);
 	void OpenFilesFromStdin();
 	virtual bool GrepIntoDirectory(const FilePath &directory);
@@ -919,7 +935,7 @@ protected:
 	void EnumProperties(const char *propkind);
 	void SendOneProperty(const char *kind, const char *key, const char *val);
 	void PropertyFromDirector(const char *arg);
-	void PropertyToDirector(const char *arg);
+	void PropertyToDirector(std::string_view arg);
 	// ExtensionAPI
 	intptr_t Send(Pane p, SA::Message msg, uintptr_t wParam = 0, intptr_t lParam = 0) override;
 	std::string Range(Pane p, SA::Span range) override;
@@ -929,16 +945,16 @@ protected:
 	std::string Property(const char *key) override;
 	void SetProperty(const char *key, const char *val) override;
 	void UnsetProperty(const char *key) override;
-	uintptr_t GetInstance() override;
+	uintptr_t GetInstance() noexcept override;
 	void ShutDown() override;
 	void Perform(const char *actionList) override;
 	void DoMenuCommand(int cmdID) override;
 	SA::ScintillaCall &PaneCaller(Pane p) noexcept override;
 
 	// Valid CurrentWord characters
-	bool iswordcharforsel(char ch);
-	bool isfilenamecharforsel(char ch);
-	bool islexerwordcharforsel(char ch);
+	bool iswordcharforsel(char ch) noexcept;
+	bool isfilenamecharforsel(char ch) noexcept;
+	bool islexerwordcharforsel(char ch) noexcept;
 
 	CurrentWordHighlight currentWordHighlight;
 	void HighlightCurrentWord(bool highlight);
@@ -948,7 +964,7 @@ public:
 
 	enum { maxParam = 4 };
 
-	explicit SciTEBase(Extension *ext = 0);
+	explicit SciTEBase(Extension *ext = nullptr);
 	// Deleted copy-constructor and assignment operator.
 	SciTEBase(const SciTEBase &) = delete;
 	SciTEBase(SciTEBase &&) = delete;
@@ -956,14 +972,16 @@ public:
 	void operator=(SciTEBase &&) = delete;
 	~SciTEBase() override;
 
-	void Finalise();
+	void Finalise() noexcept;
 
 	GUI::WindowID GetID() const noexcept { return wSciTE.GetID(); }
 
-	bool PerformOnNewThread(Worker *pWorker);
+	static bool PerformOnNewThread(Worker *pWorker);
 	// WorkerListener
 	void PostOnMainThread(int cmd, Worker *pWorker) override = 0;
 	virtual void WorkerCommand(int cmd, Worker *pWorker);
+	void OutputAppendString(std::string_view s);
+	void SetOutputVisibility(bool show);
 };
 
 const char *LineEndString(SA::EndOfLine eolMode) noexcept;

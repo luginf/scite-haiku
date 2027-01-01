@@ -15,14 +15,18 @@
 #include <cstdio>
 #include <ctime>
 
+#include <utility>
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <array>
 #include <map>
 #include <set>
 #include <optional>
 #include <algorithm>
+#include <ranges>
 #include <memory>
 #include <chrono>
 #include <atomic>
@@ -30,11 +34,9 @@
 
 #include <fcntl.h>
 
-#include "ILoader.h"
-
 #include "ScintillaTypes.h"
 #include "ScintillaCall.h"
-
+#include "ILoader.h"
 #include "GUI.h"
 #include "ScintillaWindow.h"
 
@@ -49,11 +51,11 @@
 #include "JobQueue.h"
 #include "Cookie.h"
 #include "Worker.h"
+#include "Utf8_16.h"
 #include "FileWorker.h"
 #include "MatchMarker.h"
 #include "Searcher.h"
 #include "SciTEBase.h"
-#include "Utf8_16.h"
 
 #if defined(GTK)
 const GUI::gui_char propUserFileName[] = GUI_TEXT(".SciTEUser.properties");
@@ -67,9 +69,9 @@ const GUI::gui_char propGlobalFileName[] = GUI_TEXT("SciTEGlobal.properties");
 const GUI::gui_char propAbbrevFileName[] = GUI_TEXT("abbrev.properties");
 
 void SciTEBase::SetFileName(const FilePath &openName, bool fixCase) {
-	if (openName.AsInternal()[0] == '\"') {
+	if (openName.AsText()[0] == '\"') {
 		// openName is surrounded by double quotes
-		GUI::gui_string pathCopy = openName.AsInternal();
+		GUI::gui_string pathCopy = openName.AsText();
 		pathCopy = pathCopy.substr(1, pathCopy.size() - 2);
 		filePath.Set(pathCopy);
 	} else {
@@ -89,27 +91,12 @@ void SciTEBase::SetFileName(const FilePath &openName, bool fixCase) {
 	ReadLocalPropFile();
 
 	SetWindowName();
-	if (buffers.buffers.size() > 0)
+	if (!buffers.buffers.empty())
 		CurrentBuffer()->file.Set(filePath);
 }
 
-// See if path exists.
-// If path is not absolute, it is combined with dir.
-// If resultPath is not NULL, it receives the absolute path if it exists.
-bool SciTEBase::Exists(const GUI::gui_char *dir, const GUI::gui_char *path, FilePath *resultPath) {
-	FilePath copy(path);
-	if (!copy.IsAbsolute() && dir) {
-		copy.SetDirectory(dir);
-	}
-	if (!copy.Exists())
-		return false;
-	if (resultPath) {
-		resultPath->Set(copy.AbsolutePath());
-	}
-	return true;
-}
-
 void SciTEBase::CountLineEnds(int &linesCR, int &linesLF, int &linesCRLF) {
+	constexpr SA::Position maxCheck = 1'000'000;
 	linesCR = 0;
 	linesLF = 0;
 	linesCRLF = 0;
@@ -129,7 +116,7 @@ void SciTEBase::CountLineEnds(int &linesCR, int &linesLF, int &linesCRLF) {
 			if (chPrev != '\r') {
 				linesLF++;
 			}
-		} else if (i > 1000000) {
+		} else if (i > maxCheck) {
 			return;
 		}
 		chPrev = ch;
@@ -154,40 +141,41 @@ void SciTEBase::DiscoverEOLSetting() {
 
 // Look inside the first line for a #! clue regarding the language
 std::string SciTEBase::DiscoverLanguage() {
-	const SA::Position length = std::min<SA::Position>(LengthDocument(), 64 * 1024);
-	std::string buf = wEditor.StringOfSpan(SA::Span(0, length));
+	constexpr SA::Position oneK = 1024;
+	const SA::Position length = std::min(LengthDocument(), 64 * oneK);
+	std::string buf = wEditor.StringOfRange(SA::Span(0, length));
 	std::string languageOverride;
 	std::string_view line = ExtractLine(buf);
-	if (StartsWith(line, "<?xml")) {
+	if (line.starts_with("<?xml")) {
 		languageOverride = "xml";
-	} else if (StartsWith(line, "#!")) {
+	} else if (line.starts_with("#!")) {
 		line.remove_prefix(2);
 		std::string l1(line);
-		std::replace(l1.begin(), l1.end(), '\\', ' ');
-		std::replace(l1.begin(), l1.end(), '/', ' ');
-		std::replace(l1.begin(), l1.end(), '\t', ' ');
+		std::ranges::replace(l1, '\\', ' ');
+		std::ranges::replace(l1, '/', ' ');
+		std::ranges::replace(l1, '\t', ' ');
 		Substitute(l1, "  ", " ");
 		Substitute(l1, "  ", " ");
 		Substitute(l1, "  ", " ");
 		::Remove(l1, std::string("\r"));
 		::Remove(l1, std::string("\n"));
-		if (StartsWith(l1, " ")) {
+		if (l1.starts_with(" ")) {
 			l1 = l1.substr(1);
 		}
-		std::replace(l1.begin(), l1.end(), ' ', '\0');
+		std::ranges::replace(l1, ' ', '\0');
 		l1.append(1, '\0');
 		const char *word = l1.c_str();
 		while (*word) {
 			std::string propShBang("shbang.");
 			propShBang.append(word);
 			std::string langShBang = props.GetExpandedString(propShBang);
-			if (langShBang.length()) {
+			if (!langShBang.empty()) {
 				languageOverride = langShBang;
 			}
 			word += strlen(word) + 1;
 		}
 	}
-	if (languageOverride.length()) {
+	if (!languageOverride.empty()) {
 		languageOverride.insert(0, "x.");
 	}
 	return languageOverride;
@@ -198,7 +186,8 @@ void SciTEBase::DiscoverIndentSetting() {
 	TextReader acc(wEditor);
 	bool newline = true;
 	int indent = 0; // current line indentation
-	int tabSizes[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // number of lines with corresponding indentation (index 0 - tab)
+	constexpr int maxTab = 8;
+	std::array<int, maxTab+1> tabSizes {}; // number of lines with corresponding indentation (index 0 - tab)
 	int prevIndent = 0; // previous line indentation
 	int prevTabSize = -1; // previous line tab size
 	for (int i = 0; i < lengthDoc; i++) {
@@ -213,7 +202,7 @@ void SciTEBase::DiscoverIndentSetting() {
 				if (indent == prevIndent && prevTabSize != -1) {
 					tabSizes[prevTabSize]++;
 				} else if (indent > prevIndent && prevIndent != -1) {
-					if (indent - prevIndent <= 8) {
+					if (indent - prevIndent <= maxTab) {
 						prevTabSize = indent - prevIndent;
 						tabSizes[prevTabSize]++;
 					} else {
@@ -232,7 +221,7 @@ void SciTEBase::DiscoverIndentSetting() {
 	}
 	// maximum non-zero indent
 	int topTabSize = -1;
-	for (int j = 0; j <= 8; j++) {
+	for (int j = 0; j <= maxTab; j++) {
 		if (tabSizes[j] && (topTabSize == -1 || tabSizes[j] > tabSizes[topTabSize])) {
 			topTabSize = j;
 		}
@@ -247,11 +236,43 @@ void SciTEBase::DiscoverIndentSetting() {
 	}
 }
 
-void SciTEBase::OpenCurrentFile(long long fileSize, bool suppressMessage, bool asynchronous) {
+namespace {
+
+SA::DocumentOption LoadingOptions(const PropSetFile &props, const long long fileSize) {
+	SA::DocumentOption docOptions = SA::DocumentOption::Default;
+
+	const long long sizeLarge = props.GetLongLong("file.size.large");
+	if (sizeLarge && (fileSize > sizeLarge))
+		docOptions = SA::DocumentOption::TextLarge;
+
+	const long long sizeNoStyles = props.GetLongLong("file.size.no.styles");
+	if (sizeNoStyles && (fileSize > sizeNoStyles))
+		docOptions = docOptions | SA::DocumentOption::StylesNone;
+
+	return docOptions;
+}
+
+void AddText(GUI::ScintillaWindow &wDestination, std::string_view sv) {
+	wDestination.AddText(sv.size(), sv.data());
+}
+
+}
+
+void SciTEBase::OpenCurrentFile(const long long fileSize, bool suppressMessage, bool asynchronous) {
+	// Allocate a bit extra to allow minor edits without reallocation.
+	const long long fileAllocationSize = fileSize + 1000;
+	if (fileAllocationSize >= PTRDIFF_MAX || fileSize < 0) {
+		if (!suppressMessage) {
+			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", filePath.AsText());
+			WindowMessageBox(wSciTE, msg);
+		}
+		return;
+	}
+
 	if (CurrentBuffer()->pFileWorker) {
 		// Already performing an asynchronous load or save so do not restart load
 		if (!suppressMessage) {
-			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", filePath.AsInternal());
+			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", filePath.AsText());
 			WindowMessageBox(wSciTE, msg);
 		}
 		return;
@@ -260,7 +281,7 @@ void SciTEBase::OpenCurrentFile(long long fileSize, bool suppressMessage, bool a
 	FILE *fp = filePath.Open(fileRead);
 	if (!fp) {
 		if (!suppressMessage) {
-			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", filePath.AsInternal());
+			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", filePath.AsText());
 			WindowMessageBox(wSciTE, msg);
 		}
 		if (!wEditor.UndoCollection()) {
@@ -269,33 +290,22 @@ void SciTEBase::OpenCurrentFile(long long fileSize, bool suppressMessage, bool a
 		return;
 	}
 
-	CurrentBuffer()->SetTimeFromFile();
+	const SA::Position bufferSize = static_cast<SA::Position>(fileAllocationSize);
 
-	wEditor.BeginUndoAction();	// Group together clear and insert
-	wEditor.ClearAll();
+	CurrentBuffer()->SetTimeFromFile();
 
 	CurrentBuffer()->lifeState = Buffer::LifeState::reading;
 	if (asynchronous) {
+		wEditor.ClearAll();
 		// Turn grey while loading
 		wEditor.StyleSetBack(StyleDefault, 0xEEEEEE);
 		wEditor.SetReadOnly(true);
 		assert(CurrentBufferConst()->pFileWorker == nullptr);
-		Scintilla::ILoader *pdocLoad;
+		Scintilla::ILoader *pdocLoad = nullptr;
 		try {
-			SA::DocumentOption docOptions = SA::DocumentOption::Default;
-
-			const long long sizeLarge = props.GetLongLong("file.size.large");
-			if (sizeLarge && (fileSize > sizeLarge))
-				docOptions = SA::DocumentOption::TextLarge;
-
-			const long long sizeNoStyles = props.GetLongLong("file.size.no.styles");
-			if (sizeNoStyles && (fileSize > sizeNoStyles))
-				docOptions = static_cast<SA::DocumentOption>(
-						     static_cast<int>(docOptions) | static_cast<int>(SA::DocumentOption::StylesNone));
-
+			const SA::DocumentOption docOptions = LoadingOptions(props, fileSize);
 			pdocLoad = static_cast<Scintilla::ILoader *>(
-					   wEditor.CreateLoader(static_cast<SA::Position>(fileSize) + 1000,
-								docOptions));
+					   wEditor.CreateLoader(bufferSize, docOptions));
 		} catch (...) {
 			wEditor.SetStatus(SA::Status::Ok);
 			return;
@@ -304,35 +314,25 @@ void SciTEBase::OpenCurrentFile(long long fileSize, bool suppressMessage, bool a
 		CurrentBuffer()->pFileWorker->sleepTime = props.GetInt("asynchronous.sleep");
 		PerformOnNewThread(CurrentBuffer()->pFileWorker.get());
 	} else {
-		wEditor.Allocate(static_cast<SA::Position>(fileSize) + 1000);
-
-		Utf8_16_Read convert;
-		std::vector<char> data(blockSize);
-		size_t lenFile = fread(&data[0], 1, data.size(), fp);
-		const UniMode umCodingCookie = CodingCookieValue(std::string_view(data.data(), lenFile));
-		while (lenFile > 0) {
-			lenFile = convert.convert(&data[0], lenFile);
-			const char *dataBlock = convert.getNewBuf();
-			wEditor.AddText(lenFile, dataBlock);
-			lenFile = fread(&data[0], 1, data.size(), fp);
-			if (lenFile == 0) {
-				// Handle case where convert is holding a lead surrogate but no more data
-				const size_t lenFileTrail = convert.convert(nullptr, lenFile);
-				if (lenFileTrail) {
-					const char *dataTrail = convert.getNewBuf();
-					wEditor.AddText(lenFileTrail, dataTrail);
-				}
+		std::unique_ptr<Utf8_16::Reader> convert = Utf8_16::Reader::Allocate();
+		{
+			UndoBlock ub(wEditor);	// Group together clear and insert
+			wEditor.ClearAll();
+			wEditor.Allocate(bufferSize);
+			std::vector<char> data(blockSize);
+			size_t lenFile = fread(data.data(), 1, data.size(), fp);
+			while (lenFile > 0) {
+				const std::string_view dataBlock = convert->convert(std::string_view(data.data(), lenFile));
+				AddText(wEditor, dataBlock);
+				lenFile = fread(data.data(), 1, data.size(), fp);
 			}
+			fclose(fp);
+			// Handle case where convert is holding a lead surrogate but no more data
+			const std::string_view dataTrail = convert->convert("");
+			AddText(wEditor, dataTrail);
 		}
-		fclose(fp);
-		wEditor.EndUndoAction();
 
-		CurrentBuffer()->unicodeMode = static_cast<UniMode>(
-						       static_cast<int>(convert.getEncoding()));
-		// Check the first two lines for coding cookies
-		if (CurrentBuffer()->unicodeMode == UniMode::uni8Bit) {
-			CurrentBuffer()->unicodeMode = umCodingCookie;
-		}
+		CurrentBuffer()->unicodeMode = convert->getEncoding();
 
 		CompleteOpen(OpenCompletion::synchronous);
 	}
@@ -346,13 +346,14 @@ void SciTEBase::TextRead(FileWorker *pFileWorker) {
 		buffers.buffers[iBuffer].unicodeMode = pFileLoader->unicodeMode;
 		buffers.buffers[iBuffer].lifeState = Buffer::LifeState::readAll;
 		if (pFileLoader->err) {
-			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", pFileLoader->path.AsInternal());
+			GUI::gui_string msg = LocaliseMessage("Could not open file '^0'.", pFileLoader->path.AsText());
 			WindowMessageBox(wSciTE, msg);
 			// Should refuse to save when failure occurs
 			buffers.buffers[iBuffer].lifeState = Buffer::LifeState::empty;
 		}
 		// Switch documents
-		void *pdocLoading = pFileLoader->pLoader->ConvertToDocument();
+		SA::IDocumentEditable *pdocLoading = static_cast<SA::IDocumentEditable *>(
+			pFileLoader->pLoader->ConvertToDocument());
 		pFileLoader->pLoader = nullptr;
 		SwitchDocumentAt(iBuffer, pdocLoading);
 		if (iBuffer == buffers.Current()) {
@@ -380,9 +381,9 @@ void SciTEBase::CompleteOpen(OpenCompletion oc) {
 		ReadProperties();
 	}
 
-	if (language == "" || language == "null") {
+	if (language.empty() || language == "null") {
 		std::string languageOverride = DiscoverLanguage();
-		if (languageOverride.length()) {
+		if (!languageOverride.empty()) {
 			CurrentBuffer()->overrideExtension = languageOverride;
 			CurrentBuffer()->lifeState = Buffer::LifeState::opened;
 			ReadProperties();
@@ -414,7 +415,7 @@ void SciTEBase::CompleteOpen(OpenCompletion oc) {
 	if (!wEditor.UndoCollection()) {
 		wEditor.SetUndoCollection(true);
 		wEditor.SetSavePoint();
-		wEditor.SetChangeHistory(static_cast<SA::ChangeHistoryOption>(props.GetInt("change.history")));
+		wEditor.SetChangeHistory(props.GetEnum("change.history", SA::ChangeHistoryOption::Disabled));
 	} else {
 		wEditor.SetSavePoint();
 	}
@@ -474,7 +475,7 @@ void SciTEBase::TextWritten(FileWorker *pFileWorker) {
 			}
 		}
 	} else {
-		GUI::gui_string msg = LocaliseMessage("Could not find buffer '^0'.", pathSaved.AsInternal());
+		GUI::gui_string msg = LocaliseMessage("Could not find buffer '^0'.", pathSaved.AsText());
 		WindowMessageBox(wSciTE, msg);
 	}
 
@@ -495,29 +496,29 @@ void SciTEBase::TextWritten(FileWorker *pFileWorker) {
 }
 
 void SciTEBase::UpdateProgress(Worker *) {
-	GUI::gui_string prog;
 	BackgroundActivities bgActivities = buffers.CountBackgroundActivities();
 	const int countBoth = bgActivities.loaders + bgActivities.storers;
 	if (countBoth == 0) {
 		// Should hide UI
 		ShowBackgroundProgress(GUI_TEXT(""), 0, 0);
 	} else {
+		GUI::gui_string prog;
 		if (countBoth == 1) {
 			prog += LocaliseMessage(bgActivities.loaders ? "Opening '^0'" : "Saving '^0'",
-						bgActivities.fileNameLast.c_str());
+						bgActivities.fileNameLast);
 		} else {
 			if (bgActivities.loaders) {
-				prog += LocaliseMessage("Opening ^0 files ", GUI::StringFromInteger(bgActivities.loaders).c_str());
+				prog += LocaliseMessage("Opening ^0 files ", GUI::StringFromInteger(bgActivities.loaders));
 			}
 			if (bgActivities.storers) {
-				prog += LocaliseMessage("Saving ^0 files ", GUI::StringFromInteger(bgActivities.storers).c_str());
+				prog += LocaliseMessage("Saving ^0 files ", GUI::StringFromInteger(bgActivities.storers));
 			}
 		}
 		ShowBackgroundProgress(prog, bgActivities.totalWork, bgActivities.totalProgress);
 	}
 }
 
-bool SciTEBase::PreOpenCheck(const GUI::gui_char *) {
+bool SciTEBase::PreOpenCheck(const GUI::gui_string &) {
 	return false;
 }
 
@@ -527,7 +528,7 @@ bool SciTEBase::Open(const FilePath &file, OpenFlags of) {
 	FilePath absPath = file.AbsolutePath();
 	if (!absPath.IsUntitled() && absPath.IsDirectory()) {
 		GUI::gui_string msg = LocaliseMessage("Path '^0' is a directory so can not be opened.",
-						      absPath.AsInternal());
+						      absPath.AsText());
 		WindowMessageBox(wSciTE, msg);
 		return false;
 	}
@@ -555,7 +556,7 @@ bool SciTEBase::Open(const FilePath &file, OpenFlags of) {
 		const GUI::gui_string sSize = GUI::StringFromLongLong(fileSize);
 		const GUI::gui_string msg = LocaliseMessage("File '^0' is ^1 bytes long, "
 					    "larger than 2GB which is the largest SciTE can open.",
-					    absPath.AsInternal(), sSize.c_str());
+					    absPath.AsText(), sSize);
 		WindowMessageBox(wSciTE, msg, mbsIconWarning);
 		return false;
 	}
@@ -569,7 +570,7 @@ bool SciTEBase::Open(const FilePath &file, OpenFlags of) {
 			const GUI::gui_string msg = LocaliseMessage("File '^0' is ^1 bytes long,\n"
 						    "larger than the ^2 bytes limit set in the properties.\n"
 						    "Do you still want to open it?",
-						    absPath.AsInternal(), sSize.c_str(), sMaxSize.c_str());
+						    absPath.AsText(), sSize, sMaxSize);
 			const MessageBoxChoice answer = WindowMessageBox(wSciTE, msg, mbsYesNo | mbsIconWarning);
 			if (answer != MessageBoxChoice::yes) {
 				return false;
@@ -593,12 +594,14 @@ bool SciTEBase::Open(const FilePath &file, OpenFlags of) {
 	SetFileName(absPath);
 
 	propsDiscovered.Clear();
-	std::string discoveryScript = props.GetExpandedString("command.discover.properties");
-	if (discoveryScript.length()) {
-		std::string propertiesText = CommandExecute(GUI::StringFromUTF8(discoveryScript).c_str(),
-					     absPath.Directory().AsInternal());
-		if (propertiesText.size()) {
-			propsDiscovered.ReadFromMemory(propertiesText.c_str(), propertiesText.size(), absPath.Directory(), filter, nullptr, 0);
+	if (propsUser.GetInt("discover.properties")) {
+		std::string discoveryScript = props.GetExpandedString("command.discover.properties");
+		if (!discoveryScript.empty()) {
+			std::string propertiesText = CommandExecute(GUI::StringFromUTF8(discoveryScript).c_str(),
+						     absPath.Directory().AsInternal());
+			if (!propertiesText.empty()) {
+				propsDiscovered.ReadFromMemory(propertiesText, absPath.Directory(), filter, nullptr, 0);
+			}
 		}
 	}
 	CurrentBuffer()->props = propsDiscovered;
@@ -613,21 +616,32 @@ bool SciTEBase::Open(const FilePath &file, OpenFlags of) {
 	if (!filePath.IsUntitled()) {
 		wEditor.SetReadOnly(false);
 		wEditor.Cancel();
-		if (of & ofPreserveUndo) {
+
+		bool allowUndoLoad = of & ofPreserveUndo;
+
+		asynchronous = (fileSize > props.GetInt("background.open.size", -1)) &&
+			!(of & (ofPreserveUndo | ofSynchronous));
+		const SA::DocumentOption loadingOptions = LoadingOptions(props, fileSize);
+		if (!asynchronous && loadingOptions != wEditor.DocumentOptions()) {
+			// File needs different options than current document so create new.
+			SwitchDocumentAt(buffers.Current(), wEditor.CreateDocument(0, loadingOptions));
+			allowUndoLoad = false;
+		}
+
+		if (allowUndoLoad) {
 			wEditor.BeginUndoAction();
 		} else {
 			wEditor.SetUndoCollection(false);
 		}
 
-		asynchronous = (fileSize > props.GetInt("background.open.size", -1)) &&
-			       !(of & (ofPreserveUndo|ofSynchronous));
 		OpenCurrentFile(fileSize, of & ofQuiet, asynchronous);
 
-		if (of & ofPreserveUndo) {
+		if (allowUndoLoad) {
 			wEditor.EndUndoAction();
 		} else {
 			wEditor.EmptyUndoBuffer();
 		}
+
 		CurrentBuffer()->isReadOnly = props.GetInt("read.only");
 		wEditor.SetReadOnly(CurrentBuffer()->isReadOnly);
 	}
@@ -647,29 +661,36 @@ bool SciTEBase::Open(const FilePath &file, OpenFlags of) {
 // Returns true if editor should get the focus
 bool SciTEBase::OpenSelected() {
 	std::string selName = SelectionFilename();
-	if (selName.length() == 0) {
+	if (selName.empty()) {
 		WarnUser(warnWrongFile);
 		return false;	// No selection
 	}
 
 #if !defined(GTK)
-	if (StartsWith(selName, "http:") ||
-			StartsWith(selName, "https:") ||
-			StartsWith(selName, "ftp:") ||
-			StartsWith(selName, "ftps:") ||
-			StartsWith(selName, "news:") ||
-			StartsWith(selName, "mailto:")) {
-		std::string cmd = selName;
-		AddCommand(cmd, "", JobSubsystem::shell);
+	if (selName.starts_with("http:") ||
+			selName.starts_with("https:") ||
+			selName.starts_with("ftp:") ||
+			selName.starts_with("ftps:") ||
+			selName.starts_with("news:") ||
+			selName.starts_with("mailto:")) {
+		AddCommand(selName, "", JobSubsystem::shell);
 		return false;	// Job is done
 	}
 #endif
 
-	if (StartsWith(selName, "file://")) {
-		selName.erase(0, 7);
-		if (selName[0] == '/' && selName[2] == ':') { // file:///C:/filename.ext
+	constexpr std::string_view filePrefix = "file://";
+	if (selName.starts_with(filePrefix)) {
+		selName.erase(0, filePrefix.length());
+		if (selName.length() > 2 && selName[0] == '/' && selName[2] == ':') { // file:///C:/filename.ext
 			selName.erase(0, 1);
 		}
+	}
+
+	if (selName.starts_with("~/")) {
+		selName.erase(0, 2);
+		const FilePath selPath(GUI::StringFromUTF8(selName));
+		const FilePath expandedPath(FilePath::UserHomeDirectory(), selPath);
+		selName = expandedPath.AsUTF8();
 	}
 
 	std::string fileNameForExtension = ExtensionFileName();
@@ -711,45 +732,38 @@ bool SciTEBase::OpenSelected() {
 		// Support the ctags format
 
 		if (lineNumber == 0) {
-			cTag = GetCTag();
+			cTag = GetCTag(pwFocussed);
 		}
 	}
 
 	FilePath path;
 	// Don't load the path of the current file if the selected
 	// filename is an absolute pathname
-	GUI::gui_string selFN = GUI::StringFromUTF8(selName);
+	const GUI::gui_string selFN = GUI::StringFromUTF8(selName);
 	if (!FilePath(selFN).IsAbsolute()) {
 		path = filePath.Directory();
 		// If not there, look in openpath
-		if (!Exists(path.AsInternal(), selFN.c_str(), nullptr)) {
-			GUI::gui_string openPath = GUI::StringFromUTF8(props.GetNewExpandString(
+		if (!FindPath(selFN, path)) {
+			const GUI::gui_string openPath = GUI::StringFromUTF8(props.GetNewExpandString(
 							   "openpath.", fileNameForExtension));
-			while (openPath.length()) {
-				GUI::gui_string tryPath(openPath);
-				const size_t sepIndex = tryPath.find(listSepString);
-				if ((sepIndex != GUI::gui_string::npos) && (sepIndex != 0)) {
-					tryPath.erase(sepIndex);
-					openPath.erase(0, sepIndex + 1);
-				} else {
-					openPath.erase();
-				}
-				if (Exists(tryPath.c_str(), selFN.c_str(), nullptr)) {
-					path.Set(tryPath.c_str());
+			const std::vector<GUI::gui_string> openPaths = StringSplit(openPath, listSepString[0]);
+			for (const GUI::gui_string &tryPath : openPaths) {
+				if (FindPath(selFN, tryPath)) {
+					path = tryPath;
 					break;
 				}
 			}
 		}
 	}
-	FilePath pathReturned;
-	if (Exists(path.AsInternal(), selFN.c_str(), &pathReturned)) {
+	const std::optional<FilePath> pathReturned = FindPath(selFN, path);
+	if (pathReturned) {
 		// Open synchronously if want to seek line number or search tag
-		const OpenFlags of = ((lineNumber > 0) || (cTag.length() != 0)) ? ofSynchronous : ofNone;
-		if (Open(pathReturned, of)) {
+		const OpenFlags of = ((lineNumber > 0) || (!cTag.empty())) ? ofSynchronous : ofNone;
+		if (Open(pathReturned.value(), of)) {
 			if (lineNumber > 0) {
 				wEditor.GotoLine(lineNumber - 1);
-			} else if (cTag.length() != 0) {
-				const SA::Line cTagLine = IntegerFromText(cTag.c_str());
+			} else if (!cTag.empty()) {
+				const SA::Line cTagLine = IntPtrFromString(cTag, 0);
 				if (cTagLine > 0) {
 					wEditor.GotoLine(cTagLine - 1);
 				} else {
@@ -789,15 +803,16 @@ void SciTEBase::Revert() {
 	if (filePath.IsUntitled()) {
 		wEditor.ClearAll();
 	} else {
+		constexpr SA::Position maxShortFile = 1'000'000;
 		const FilePosition fp = GetFilePosition();
 		const long long fileLength = filePath.GetFileLength();
 		const UniMode uniMode = CurrentBuffer()->unicodeMode;
-		if ((fileLength < 1000000) && (uniMode == UniMode::cookie || uniMode == UniMode::uni8Bit || uniMode == UniMode::utf8)) {
+		if ((fileLength < maxShortFile) && (uniMode == UniMode::cookie || uniMode == UniMode::uni8Bit || uniMode == UniMode::utf8)) {
 			// If short and file and memory use same encoding
 			const std::string contents = filePath.Read();
 			// Check for BOM that matches file mode
 			const std::string_view svUtf8BOM(UTF8BOM);
-			if ((uniMode == UniMode::utf8) && !StartsWith(contents, svUtf8BOM)) {
+			if ((uniMode == UniMode::utf8) && !contents.starts_with(svUtf8BOM)) {
 				// Should have BOM but doesn't so use full load
 				OpenCurrentFile(fileLength, false, false);
 			} else {
@@ -844,11 +859,11 @@ void SciTEBase::CheckReload() {
 					if (CurrentBuffer()->isDirty) {
 						msg = LocaliseMessage(
 							      "The file '^0' has been modified. Should it be reloaded?",
-							      filePath.AsInternal());
+							      filePath.AsText());
 					} else {
 						msg = LocaliseMessage(
 							      "The file '^0' has been modified outside SciTE. Should it be reloaded?",
-							      FileNameExt().AsInternal());
+							      FileNameExt().AsText());
 					}
 					const MessageBoxChoice decision = WindowMessageBox(wSciTE, msg, mbsYesNo | mbsIconQuestion);
 					if (decision == MessageBoxChoice::yes) {
@@ -871,7 +886,7 @@ void SciTEBase::CheckReload() {
 			SetBuffersMenu();
 			GUI::gui_string msg = LocaliseMessage(
 						      "The file '^0' has been deleted.",
-						      filePath.AsInternal());
+						      filePath.AsText());
 			WindowMessageBox(wSciTE, msg, mbsOK);
 		}
 	}
@@ -888,24 +903,22 @@ void SciTEBase::Activate(bool activeApp) {
 }
 
 FilePath SciTEBase::SaveName(const char *ext) const {
-	GUI::gui_string savePath = filePath.AsInternal();
-	if (ext) {
-		int dot = static_cast<int>(savePath.length() - 1);
-		while ((dot >= 0) && (savePath[dot] != '.')) {
-			dot--;
-		}
-		if (dot >= 0) {
-			const int keepExt = props.GetInt("export.keep.ext");
-			if (keepExt == 0) {
-				savePath.erase(dot);
-			} else if (keepExt == 2) {
-				savePath[dot] = '_';
-			}
-		}
-		savePath += GUI::StringFromUTF8(ext);
+	if (!ext) {
+		return filePath;
 	}
-	//~ fprintf(stderr, "SaveName <%s> <%s> <%s>\n", filePath.AsInternal(), savePath.c_str(), ext);
-	return FilePath(savePath.c_str());
+	const FilePath directory = filePath.Directory();
+	GUI::gui_string name = filePath.Name().AsText();
+	const size_t dot = name.rfind('.');
+	if (dot != GUI::gui_string::npos) {
+		const int keepExt = props.GetInt("export.keep.ext");
+		if (keepExt == 0) {
+			name.erase(dot);
+		} else if (keepExt == 2) {
+			name[dot] = '_';
+		}
+	}
+	name += GUI::StringFromUTF8(ext);
+	return FilePath(directory, name);
 }
 
 SciTEBase::SaveResult SciTEBase::SaveIfUnsure(bool forceQuestion, SaveFlags sf) {
@@ -914,8 +927,7 @@ SciTEBase::SaveResult SciTEBase::SaveIfUnsure(bool forceQuestion, SaveFlags sf) 
 		if (CurrentBuffer()->pFileWorker->IsLoading())
 			// In semi-loaded state so refuse to save
 			return SaveResult::cancelled;
-		else
-			return SaveResult::completed;
+		return SaveResult::completed;
 	}
 	if ((CurrentBuffer()->isDirty) && (LengthDocument() || !filePath.IsUntitled() || forceQuestion)) {
 		if (props.GetInt("are.you.sure", 1) ||
@@ -923,7 +935,7 @@ SciTEBase::SaveResult SciTEBase::SaveIfUnsure(bool forceQuestion, SaveFlags sf) 
 				forceQuestion) {
 			GUI::gui_string msg;
 			if (!filePath.IsUntitled()) {
-				msg = LocaliseMessage("Save changes to '^0'?", filePath.AsInternal());
+				msg = LocaliseMessage("Save changes to '^0'?", filePath.AsText());
 			} else {
 				msg = LocaliseMessage("Save changes to (Untitled)?");
 			}
@@ -933,10 +945,9 @@ SciTEBase::SaveResult SciTEBase::SaveIfUnsure(bool forceQuestion, SaveFlags sf) 
 					return SaveResult::cancelled;
 			}
 			return (decision == MessageBoxChoice::cancel) ? SaveResult::cancelled : SaveResult::completed;
-		} else {
-			if (!Save(sf))
-				return SaveResult::cancelled;
 		}
+		if (!Save(sf))
+			return SaveResult::cancelled;
 	}
 	return SaveResult::completed;
 }
@@ -1112,18 +1123,15 @@ private:
 void SciTEBase::StripTrailingSpaces() {
 	const SA::Line maxLines = wEditor.LineCount();
 	SelectionKeeper keeper(wEditor);
-	for (int line = 0; line < maxLines; line++) {
+	for (SA::Line line = 0; line < maxLines; line++) {
 		const SA::Position lineStart = wEditor.LineStart(line);
 		const SA::Position lineEnd = wEditor.LineEnd(line);
-		SA::Position i = lineEnd - 1;
-		char ch = wEditor.CharacterAt(i);
-		while ((i >= lineStart) && ((ch == ' ') || (ch == '\t'))) {
-			i--;
-			ch = wEditor.CharacterAt(i);
+		SA::Position firstSpace = lineEnd;
+		while ((firstSpace > lineStart) && IsSpaceOrTab(wEditor.CharacterAt(firstSpace-1))) {
+			firstSpace--;
 		}
-		if (i < (lineEnd - 1)) {
-			wEditor.SetTarget(SA::Span(i + 1, lineEnd));
-			wEditor.ReplaceTarget("");
+		if (firstSpace < lineEnd) {
+			wEditor.DeleteRange(firstSpace, lineEnd-firstSpace);
 		}
 	}
 }
@@ -1145,7 +1153,7 @@ void SciTEBase::EnsureFinalNewLine() {
 bool SciTEBase::PrepareBufferForSave(const FilePath &saveName) {
 	bool retVal = false;
 	// Perform clean ups on text before saving
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 	if (stripTrailingSpaces)
 		StripTrailingSpaces();
 	if (ensureFinalLineEnd)
@@ -1155,8 +1163,6 @@ bool SciTEBase::PrepareBufferForSave(const FilePath &saveName) {
 
 	if (extender)
 		retVal = extender->OnBeforeSave(saveName.AsUTF8().c_str());
-
-	wEditor.EndUndoAction();
 
 	return retVal;
 }
@@ -1180,38 +1186,31 @@ bool SciTEBase::SaveBuffer(const FilePath &saveName, SaveFlags sf) {
 				if (PerformOnNewThread(CurrentBuffer()->pFileWorker.get())) {
 					retVal = true;
 				} else {
-					GUI::gui_string msg = LocaliseMessage("Failed to save file '^0' as thread could not be started.", saveName.AsInternal());
+					GUI::gui_string msg = LocaliseMessage("Failed to save file '^0' as thread could not be started.",
+						saveName.AsText());
 					WindowMessageBox(wSciTE, msg);
 				}
 			} else {
-				Utf8_16_Write convert;
-				if (CurrentBuffer()->unicodeMode != UniMode::cookie) {	// Save file with cookie without BOM.
-					convert.setEncoding(static_cast<Utf8_16::encodingType>(
-								    static_cast<int>(CurrentBuffer()->unicodeMode)));
-				}
-				convert.setfile(fp);
-				std::vector<char> data(blockSize + 1);
+				std::unique_ptr<Utf8_16::Writer> convert = Utf8_16::Writer::Allocate(CurrentBuffer()->unicodeMode, blockSize);
+				std::vector<char> data(blockSize);
 				retVal = true;
-				size_t grabSize = 0;
-				for (size_t i = 0; i < lengthDoc; i += grabSize) {
-					grabSize = lengthDoc - i;
-					if (grabSize > blockSize)
-						grabSize = blockSize;
+				for (size_t startBlock = 0; startBlock < lengthDoc;) {
+					size_t grabSize = std::min(lengthDoc - startBlock, blockSize);
 					// Round down so only whole characters retrieved.
-					grabSize = wEditor.PositionBefore(i + grabSize + 1) - i;
-					const SA::Span rangeGrab(static_cast<SA::Position>(i),
-								  static_cast<SA::Position>(i + grabSize));
-					wEditor.SetTarget(rangeGrab);
-					wEditor.TargetText(&data[0]);
-					const size_t written = convert.fwrite(&data[0], grabSize);
+					grabSize = wEditor.PositionBefore(startBlock + grabSize + 1) - startBlock;
+					const SA::Span rangeGrab(startBlock, startBlock + grabSize);
+					CopyText(wEditor, data.data(), rangeGrab);
+					const size_t written = convert->fwrite(std::string_view(data.data(), grabSize), fp);
 					if (written == 0) {
 						retVal = false;
 						break;
 					}
+					startBlock += grabSize;
 				}
-				if (convert.fclose() != 0) {
+				if (fclose(fp) != 0) {
 					retVal = false;
 				}
+				fp = nullptr;
 			}
 		}
 	}
@@ -1241,7 +1240,7 @@ bool SciTEBase::Save(SaveFlags sf) {
 		if (CurrentBuffer()->ShouldNotSave()) {
 			msg = LocaliseMessage(
 				      "The file '^0' has not yet been loaded entirely, so it can not be saved right now. Please retry in a while.",
-				      filePath.AsInternal());
+				      filePath.AsText());
 			WindowMessageBox(wSciTE, msg);
 			// It is OK to not save this file
 			return true;
@@ -1250,7 +1249,7 @@ bool SciTEBase::Save(SaveFlags sf) {
 		if (CurrentBuffer()->pFileWorker) {
 			msg = LocaliseMessage(
 				      "The file '^0' is already being saved.",
-				      filePath.AsInternal());
+				      filePath.AsText());
 			WindowMessageBox(wSciTE, msg);
 			// It is OK to not save this file
 			return true;
@@ -1263,7 +1262,7 @@ bool SciTEBase::Save(SaveFlags sf) {
 			if ((newModTime != 0) && (CurrentBuffer()->fileModTime != 0) &&
 					(newModTime != CurrentBuffer()->fileModTime)) {
 				msg = LocaliseMessage("The file '^0' has been modified outside SciTE. Should it be saved?",
-						      filePath.AsInternal());
+						      filePath.AsText());
 				const MessageBoxChoice decision = WindowMessageBox(wSciTE, msg, mbsYesNo | mbsIconQuestion);
 				if (decision == MessageBoxChoice::no) {
 					return false;
@@ -1286,7 +1285,7 @@ bool SciTEBase::Save(SaveFlags sf) {
 			if (!CurrentBuffer()->failedSave) {
 				CurrentBuffer()->failedSave = true;
 				msg = LocaliseMessage(
-					      "Could not save file '^0'. Save under a different name?", filePath.AsInternal());
+					      "Could not save file '^0'. Save under a different name?", filePath.AsText());
 				const MessageBoxChoice decision = WindowMessageBox(wSciTE, msg, mbsYesNo | mbsIconWarning);
 				if (decision == MessageBoxChoice::yes) {
 					return SaveAsDialog();
@@ -1295,26 +1294,25 @@ bool SciTEBase::Save(SaveFlags sf) {
 			return false;
 		}
 		return true;
-	} else {
-		if (props.GetString("save.path.suggestion").length()) {
-			const time_t t = time(nullptr);
-			char timeBuff[15];
-			strftime(timeBuff, sizeof(timeBuff), "%Y%m%d%H%M%S",  localtime(&t));
-			PropSetFile propsSuggestion;
-			propsSuggestion.superPS = &props;  // Allow access to other settings
-			propsSuggestion.Set("TimeStamp", timeBuff);
-			propsSuggestion.SetPath("SciteUserHome", GetSciteUserHome());
-			std::string savePathSuggestion = propsSuggestion.GetExpandedString("save.path.suggestion");
-			std::replace(savePathSuggestion.begin(), savePathSuggestion.end(), '\\', '/');  // To accept "\" on Unix
-			if (savePathSuggestion.size() > 0) {
-				filePath = FilePath(GUI::StringFromUTF8(savePathSuggestion)).NormalizePath();
-			}
-		}
-		const bool ret = SaveAsDialog();
-		if (!ret)
-			filePath.Set(GUI_TEXT(""));
-		return ret;
 	}
+	if (!props.GetString("save.path.suggestion").empty()) {
+		const time_t t = time(nullptr);
+		char timeBuff[15];
+		strftime(timeBuff, sizeof(timeBuff), "%Y%m%d%H%M%S",  localtime(&t));
+		PropSetFile propsSuggestion;
+		propsSuggestion.superPS = &props;  // Allow access to other settings
+		propsSuggestion.Set("TimeStamp", timeBuff);
+		propsSuggestion.SetPath("SciteUserHome", GetSciteUserHome());
+		std::string savePathSuggestion = propsSuggestion.GetExpandedString("save.path.suggestion");
+		std::ranges::replace(savePathSuggestion, '\\', '/');  // To accept "\" on Unix
+		if (!savePathSuggestion.empty()) {
+			filePath = FilePath(GUI::StringFromUTF8(savePathSuggestion)).NormalizePath();
+		}
+	}
+	const bool ret = SaveAsDialog();
+	if (!ret)
+		filePath.Set(GUI_TEXT(""));
+	return ret;
 }
 
 void SciTEBase::SaveAs(const GUI::gui_char *file, bool fixCase) {
@@ -1335,25 +1333,24 @@ bool SciTEBase::SaveIfNotOpen(const FilePath &destFile, bool fixCase) {
 	const BufferIndex index = buffers.GetDocumentByName(absPath, true /* excludeCurrent */);
 	if (index >= 0) {
 		GUI::gui_string msg = LocaliseMessage(
-					      "File '^0' is already open in another buffer.", destFile.AsInternal());
+					      "File '^0' is already open in another buffer.", destFile.AsText());
 		WindowMessageBox(wSciTE, msg);
 		return false;
-	} else {
-		SaveAs(absPath.AsInternal(), fixCase);
-		return true;
 	}
+	SaveAs(absPath.AsInternal(), fixCase);
+	return true;
 }
 
-void SciTEBase::AbandonAutomaticSave() {
-	CurrentBuffer()->AbandonAutomaticSave();
+void SciTEBase::AbandonAutomaticSave() const noexcept {
+	CurrentBufferConst()->AbandonAutomaticSave();
 }
 
-bool SciTEBase::IsStdinBlocked() {
+bool SciTEBase::IsStdinBlocked() noexcept {
 	return false; /* always default to blocked */
 }
 
 void SciTEBase::OpenFromStdin(bool UseOutputPane) {
-	Utf8_16_Read convert;
+	std::unique_ptr<Utf8_16::Reader> convert = Utf8_16::Reader::Allocate();
 	std::vector<char> data(blockSize);
 
 	/* if stdin is blocked, do not execute this method */
@@ -1361,22 +1358,16 @@ void SciTEBase::OpenFromStdin(bool UseOutputPane) {
 		return;
 
 	Open(FilePath());
-	if (UseOutputPane) {
-		wOutput.ClearAll();
-	} else {
+	GUI::ScintillaWindow &wText = UseOutputPane ? wOutput : wEditor;
+	if (!UseOutputPane) {
 		wEditor.BeginUndoAction();	// Group together clear and insert
-		wEditor.ClearAll();
 	}
-	size_t lenFile = fread(&data[0], 1, data.size(), stdin);
-	const UniMode umCodingCookie = CodingCookieValue(std::string_view(data.data(), lenFile));
+	wText.ClearAll();
+	size_t lenFile = fread(data.data(), 1, data.size(), stdin);
 	while (lenFile > 0) {
-		lenFile = convert.convert(&data[0], lenFile);
-		if (UseOutputPane) {
-			wOutput.AddText(lenFile, convert.getNewBuf());
-		} else {
-			wEditor.AddText(lenFile, convert.getNewBuf());
-		}
-		lenFile = fread(&data[0], 1, data.size(), stdin);
+		const std::string_view dataConverted = convert->convert(std::string_view(data.data(), lenFile));
+		AddText(wText, dataConverted);
+		lenFile = fread(data.data(), 1, data.size(), stdin);
 	}
 	if (UseOutputPane) {
 		if (props.GetInt("split.vertical") == 0) {
@@ -1388,12 +1379,7 @@ void SciTEBase::OpenFromStdin(bool UseOutputPane) {
 	} else {
 		wEditor.EndUndoAction();
 	}
-	CurrentBuffer()->unicodeMode = static_cast<UniMode>(
-					       static_cast<int>(convert.getEncoding()));
-	// Check the first two lines for coding cookies
-	if (CurrentBuffer()->unicodeMode == UniMode::uni8Bit) {
-		CurrentBuffer()->unicodeMode = umCodingCookie;
-	}
+	CurrentBuffer()->unicodeMode = convert->getEncoding();
 	if (CurrentBuffer()->unicodeMode != UniMode::uni8Bit) {
 		// Override the code page if Unicode
 		codePage = SA::CpUtf8;
@@ -1419,7 +1405,8 @@ void SciTEBase::OpenFromStdin(bool UseOutputPane) {
 }
 
 void SciTEBase::OpenFilesFromStdin() {
-	char data[8 * 1024] {};
+	constexpr size_t stdinBlockSize = 8 * 1024;
+	char data[stdinBlockSize] {};
 
 	/* if stdin is blocked, do not execute this method */
 	if (IsStdinBlocked())
@@ -1435,20 +1422,22 @@ void SciTEBase::OpenFilesFromStdin() {
 		Open(FilePath());
 }
 
+namespace {
+
 class BufferedFile {
 	FileHolder fp;
-	bool readAll;
-	bool exhausted;
-	enum {bufLen = 64 * 1024};
-	char buffer[bufLen];
-	size_t pos;
-	size_t valid;
+	bool readAll = false;
+	bool exhausted = false;
+	static constexpr size_t bufLen = 64 * 1024;
+	std::array<char, bufLen> buffer;
+	size_t pos = 0;
+	size_t valid = 0;
 	void EnsureData() noexcept {
 		if (pos >= valid) {
 			if (readAll || !fp) {
 				exhausted = true;
 			} else {
-				valid = fread(buffer, 1, bufLen, fp.get());
+				valid = fread(buffer.data(), 1, bufLen, fp.get());
 				if (valid < bufLen) {
 					readAll = true;
 				}
@@ -1457,24 +1446,25 @@ class BufferedFile {
 		}
 	}
 public:
-	explicit BufferedFile(const FilePath &fPath) : fp(fPath.Open(fileRead)) {
-		readAll = false;
+	explicit BufferedFile(const FilePath &fPath) noexcept : fp(fPath.Open(fileRead)) {
 		exhausted = !fp;
 		buffer[0] = 0;
-		pos = 0;
-		valid = 0;
 	}
-	bool Exhausted() const noexcept {
+	[[nodiscard]] bool Exhausted() const noexcept {
 		return exhausted;
 	}
-	int NextByte() noexcept {
+	[[nodiscard]] char NextByte() noexcept {
 		EnsureData();
 		if (pos >= valid) {
 			return 0;
 		}
-		return buffer[pos++];
+		const char nextValue = buffer[pos++];
+		if ((pos >= valid) && readAll) {
+			exhausted = true;
+		}
+		return nextValue;
 	}
-	bool BufferContainsNull() noexcept {
+	[[nodiscard]] bool BufferContainsNull() noexcept {
 		EnsureData();
 		for (size_t i = 0; i < valid; i++) {
 			if (buffer[i] == '\0')
@@ -1485,34 +1475,33 @@ public:
 };
 
 class FileReader {
+	// Using dynamic allocation of BufferedFile to avoid large object on stack.
 	std::unique_ptr<BufferedFile> bf;
-	int lineNum;
-	bool lastWasCR;
+	int lineNum = 0;
+	bool lastWasCR = false;
 	std::string lineToCompare;
 	std::string lineToShow;
-	bool caseSensitive;
+	bool caseSensitive = false;
 public:
 	FileReader(const FilePath &fPath, bool caseSensitive_) : bf(std::make_unique<BufferedFile>(fPath)) {
-		lineNum = 0;
-		lastWasCR = false;
 		caseSensitive = caseSensitive_;
 	}
 	// Deleted so FileReader objects can not be copied.
 	FileReader(const FileReader &) = delete;
-	const char *Next() {
+	bool Next() {
 		if (bf->Exhausted()) {
-			return nullptr;
+			return false;
 		}
 		lineToShow.clear();
 		while (!bf->Exhausted()) {
-			const int ch = bf->NextByte();
+			const char ch = bf->NextByte();
 			if (lastWasCR && ch == '\n' && lineToShow.empty()) {
 				lastWasCR = false;
 			} else if (ch == '\r' || ch == '\n') {
 				lastWasCR = ch == '\r';
 				break;
 			} else {
-				lineToShow.push_back(static_cast<char>(ch));
+				lineToShow.push_back(ch);
 			}
 		}
 		lineNum++;
@@ -1520,21 +1509,45 @@ public:
 		if (!caseSensitive) {
 			LowerCaseAZ(lineToCompare);
 		}
-		return lineToCompare.c_str();
+		return true;
 	}
-	int LineNumber() const noexcept {
+	[[nodiscard]] int LineNumber() const noexcept {
 		return lineNum;
 	}
-	const char *Original() const noexcept {
-		return lineToShow.c_str();
+	[[nodiscard]] std::string_view ComparisonText() const noexcept {
+		return lineToCompare;
 	}
-	bool BufferContainsNull() noexcept {
+	[[nodiscard]] std::string_view OriginalText() const noexcept {
+		return lineToShow;
+	}
+	[[nodiscard]] bool BufferContainsNull() noexcept {
 		return bf->BufferContainsNull();
 	}
 };
 
 constexpr bool IsWordCharacter(int ch) noexcept {
-	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')  || (ch >= '0' && ch <= '9')  || (ch == '_');
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || (ch == '_');
+}
+
+bool LineMatches(std::string_view line, std::string_view search, bool wholeWord) noexcept {
+	size_t match = line.find(search);
+	if (match == std::string_view::npos) {
+		return false;
+	}
+	if (!wholeWord) {
+		return true;
+	}
+	while (match != std::string_view::npos) {
+		const size_t endPos = match + search.length();
+		if (((match == 0) || !IsWordCharacter(line[match - 1])) &&
+			((endPos == line.length()) || !IsWordCharacter(line[endPos]))) {
+			return true;
+		}
+		match = line.find(search, match + 1);
+	}
+	return false;
+}
+
 }
 
 bool SciTEBase::GrepIntoDirectory(const FilePath &directory) {
@@ -1548,54 +1561,40 @@ void SciTEBase::GrepRecursive(GrepFlags gf, const FilePath &baseDir, const char 
 	FilePathSet directories;
 	FilePathSet files;
 	baseDir.List(directories, files);
-	const size_t searchLength = strlen(searchString);
 	std::string os;
 	for (const FilePath &fPath : files) {
 		if (jobQueue.Cancelled())
 			return;
 		if ((fileTypes.empty() || fPath.Matches(fileTypes)) &&
-			((excludedTypes.empty() || !fPath.Matches(excludedTypes)))) {
-			//OutputAppendStringSynchronised(fPath.AsUTF8().c_str());
-			//OutputAppendStringSynchronised("\n");
+			(excludedTypes.empty() || !fPath.Matches(excludedTypes))) {
 			FileReader fr(fPath, FlagIsSet(gf, GrepFlags::matchCase));
 			if (FlagIsSet(gf, GrepFlags::binary) || !fr.BufferContainsNull()) {
-				while (const char *line = fr.Next()) {
+				while (fr.Next()) {
 					if (((fr.LineNumber() % checkAfterLines) == 0) && jobQueue.Cancelled())
 						return;
-					const char *match = strstr(line, searchString);
-					if (match) {
-						if (FlagIsSet(gf, GrepFlags::wholeWord)) {
-							const char *lineEnd = line + strlen(line);
-							while (match) {
-								if (((match == line) || !IsWordCharacter(match[-1])) &&
-										((match + searchLength == (lineEnd)) || !IsWordCharacter(match[searchLength]))) {
-									break;
-								}
-								match = strstr(match + 1, searchString);
-							}
-						}
-						if (match) {
-							os.append(fPath.AsUTF8());
-							os.append(":");
-							std::string lNumber = StdStringFromInteger(fr.LineNumber());
-							os.append(lNumber);
-							os.append(":");
-							os.append(fr.Original());
-							os.append("\n");
-						}
+					if (LineMatches(fr.ComparisonText(), searchString, FlagIsSet(gf, GrepFlags::wholeWord))) {
+						os.append(fPath.AsUTF8());
+						os.append(":");
+						std::string lNumber = StdStringFromInteger(fr.LineNumber());
+						os.append(lNumber);
+						os.append(":");
+						os.append(fr.OriginalText());
+						os.append("\n");
 					}
 				}
 			}
 		}
 	}
-	if (os.length()) {
+	if (!os.empty()) {
 		if (FlagIsSet(gf, GrepFlags::stdOut)) {
 			fwrite(os.c_str(), os.length(), 1, stdout);
 		} else {
-			OutputAppendStringSynchronised(os.c_str());
+			OutputAppendStringSynchronised(os);
 		}
 	}
 	for (const FilePath &fPath : directories) {
+		if (jobQueue.Cancelled())
+			return;
 		if (FlagIsSet(gf, GrepFlags::dot) || GrepIntoDirectory(fPath.Name())) {
 			if ((excludedTypes.empty() || !fPath.Matches(excludedTypes))) {
 				GrepRecursive(gf, fPath, searchString, fileTypes, excludedTypes);
@@ -1614,7 +1613,7 @@ void SciTEBase::InternalGrep(GrepFlags gf, const FilePath &directory, GUI::gui_s
 		os.append("\" in \"");
 		os.append(GUI::UTF8FromString(fileTypes));
 		os.append("\"\n");
-		OutputAppendStringSynchronised(os.c_str());
+		OutputAppendStringSynchronised(os);
 		ShowOutputOnMainThread();
 		originalEnd += os.length();
 	}
@@ -1630,7 +1629,7 @@ void SciTEBase::InternalGrep(GrepFlags gf, const FilePath &directory, GUI::gui_s
 			sExitMessage += StdStringFromDouble(commandTime.Duration(), 3);
 		}
 		sExitMessage += "\n";
-		OutputAppendStringSynchronised(sExitMessage.c_str());
+		OutputAppendStringSynchronised(sExitMessage);
 	}
 }
 

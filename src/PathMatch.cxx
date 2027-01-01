@@ -7,12 +7,16 @@
 
 #include <cassert>
 
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <map>
+#include <set>
+#include <optional>
 #include <algorithm>
+#include <ranges>
 #include <memory>
 #include <chrono>
 
@@ -21,26 +25,6 @@
 #include "StringHelpers.h"
 #include "FilePath.h"
 #include "PathMatch.h"
-
-namespace {
-
-int IntFromString(std::u32string_view s) noexcept {
-	if (s.empty()) {
-		return 0;
-	}
-	const bool negate = s.front() == '-';
-	if (negate) {
-		s.remove_prefix(1);
-	}
-	int value = 0;
-	while (!s.empty()) {
-		value = value * 10 + s.front() - '0';
-		s.remove_prefix(1);
-	}
-	return negate ? -value : value;
-}
-
-}
 
 bool PatternMatch(std::u32string_view pattern, std::u32string_view text) noexcept {
 	if (pattern == text) {
@@ -183,7 +167,7 @@ bool PatternMatch(std::u32string_view pattern, std::u32string_view text) noexcep
 				const bool finalAlt = comma == std::u32string_view::npos;
 				const std::u32string_view oneAlt = finalAlt ? parenExpression :
 					parenExpression.substr(0, comma);
-				if (oneAlt == text.substr(0, oneAlt.length())) {
+				if (text.starts_with(oneAlt)) {
 					// match
 					inSet = true;
 					text.remove_prefix(oneAlt.length());
@@ -213,7 +197,7 @@ bool PatternMatch(std::u32string_view pattern, std::u32string_view text) noexcep
 
 namespace {
 
-static void TestPatternMatch() {
+void TestPatternMatch() {
 	static bool done = false;
 	if (done) {
 		return;
@@ -315,7 +299,7 @@ bool PathMatch(std::string pattern, std::string relPath) {
 	}
 #if defined(_WIN32)
 	// Convert Windows path separators to Unix
-	std::replace(relPath.begin(), relPath.end(), '\\', '/');
+	std::ranges::replace(relPath, '\\', '/');
 #endif
 	if (!FilePath::CaseSensitive()) {
 		pattern = GUI::LowerCaseUTF8(pattern);

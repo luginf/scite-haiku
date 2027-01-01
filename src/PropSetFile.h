@@ -11,7 +11,7 @@
 /**
  */
 
-typedef std::map<std::string, std::string, std::less<>> mapss;
+using mapss = std::map<std::string, std::string, std::less<>>;
 
 class ImportFilter {
 public:
@@ -23,7 +23,7 @@ public:
 
 class PropSetFile {
 	bool lowerKeys;
-	std::string_view GetWildUsingStart(const PropSetFile &psStart, std::string_view keybase, std::string_view filename);
+	std::string_view GetWildUsingStart(const PropSetFile &psStart, std::string_view keybase, std::string_view filename) const;
 	static bool caseSensitiveFilenames;
 	mapss props;
 public:
@@ -36,27 +36,33 @@ public:
 	void Unset(std::string_view key);
 	void Clear() noexcept;
 
-	bool Exists(std::string_view key) const;
+	[[nodiscard]] bool Exists(std::string_view key) const;
 	[[nodiscard]] std::string_view Get(std::string_view key) const;
-	std::string GetString(std::string_view key) const;
-	std::string Evaluate(std::string_view key) const;
-	std::string GetExpandedString(std::string_view key) const;
-	std::string Expand(std::string_view withVars, int maxExpands=200) const;
-	int GetInt(std::string_view key, int defaultValue=0) const;
-	intptr_t GetInteger(std::string_view key, intptr_t defaultValue=0) const;
-	long long GetLongLong(std::string_view key, long long defaultValue=0) const;
+	[[nodiscard]] std::string GetString(std::string_view key) const;
+	[[nodiscard]] std::string Evaluate(std::string_view key) const;
+	[[nodiscard]] std::string GetExpandedString(std::string_view key) const;
+	static constexpr int limitExpansions = 200;
+	[[nodiscard]] std::string Expand(std::string_view withVars, int maxExpands=limitExpansions) const;
+	[[nodiscard]] int GetInt(std::string_view key, int defaultValue=0) const;
+	[[nodiscard]] intptr_t GetInteger(std::string_view key, intptr_t defaultValue=0) const;
+	[[nodiscard]] long long GetLongLong(std::string_view key, long long defaultValue=0) const;
+
+	template <typename T>
+	[[nodiscard]] T GetEnum(std::string_view key, T defaultValue) const {
+			return static_cast<T>(GetInt(key, static_cast<int>(defaultValue)));
+	}
 
 	enum class ReadLineState { active, excludedModule, conditionFalse };
-	ReadLineState ReadLine(const char *lineBuffer, ReadLineState rls, const FilePath &directoryForImports, const ImportFilter &filter,
+	ReadLineState ReadLine(const std::string &lineBuffer, ReadLineState rls, const FilePath &directoryForImports, const ImportFilter &filter,
 			       FilePathSet *imports, size_t depth);
-	void ReadFromMemory(const char *data, size_t len, const FilePath &directoryForImports, const ImportFilter &filter,
+	void ReadFromMemory(std::string_view data, const FilePath &directoryForImports, const ImportFilter &filter,
 			    FilePathSet *imports, size_t depth);
 	void Import(const FilePath &filename, const FilePath &directoryForImports, const ImportFilter &filter,
 		    FilePathSet *imports, size_t depth);
 	bool Read(const FilePath &filename, const FilePath &directoryForImports, const ImportFilter &filter,
 		  FilePathSet *imports, size_t depth);
-	std::string_view GetWild(std::string_view keybase, std::string_view filename);
-	std::string GetNewExpandString(std::string_view keybase, std::string_view filename = "");
+	std::string_view GetWild(std::string_view keybase, std::string_view filename) const;
+	std::string GetNewExpandString(std::string_view keybase, std::string_view filename = "") const;
 	bool GetFirst(const char *&key, const char *&val) const;
 	bool GetNext(const char *&key, const char *&val) const;
 	static void SetCaseSensitiveFilenames(bool caseSensitiveFilenames_) noexcept {

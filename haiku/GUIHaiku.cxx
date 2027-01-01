@@ -74,7 +74,7 @@ static BView *PView(WindowID wid) noexcept {
 	return static_cast<BView *>(wid);
 }
 
-void Window::Destroy() {
+void Window::Destroy() noexcept {
 	// Views are owned by their window.
 	wid = nullptr;
 }
@@ -89,7 +89,7 @@ bool Window::HasFocus() const noexcept {
 	return false;
 }
 
-Rectangle Window::GetPosition() {
+Rectangle Window::GetPosition() const noexcept {
 	if (!wid)
 		return Rectangle(0, 0, 1000, 1000);
 	const BRect r = PView(wid)->Frame();
@@ -104,7 +104,7 @@ void Window::SetPosition(Rectangle rc) {
 	}
 }
 
-Rectangle Window::GetClientPosition() {
+Rectangle Window::GetClientPosition() const noexcept {
 	const Rectangle rc = GetPosition();
 	return Rectangle(0, 0, rc.Width(), rc.Height());
 }
@@ -122,7 +122,7 @@ void Window::Show(bool show) {
 	}
 }
 
-void Window::InvalidateAll() {
+void Window::InvalidateAll() noexcept {
 	if (wid)
 		PView(wid)->Invalidate();
 }
@@ -147,7 +147,7 @@ void Menu::Destroy() noexcept {
 	mid = nullptr;
 }
 
-void Menu::Show(Point pt, Window &w) {
+void Menu::Show(Point pt, const Window &w) {
 	BPopUpMenu *popup = static_cast<BPopUpMenu *>(mid);
 	if (popup && w.GetID()) {
 		popup->SetTargetForItems(BMessenger(PView(w.GetID())->Window()));
@@ -172,19 +172,7 @@ intptr_t HaikuDirectFunction(intptr_t ptr, unsigned int msg, uintptr_t wParam, i
 	return result;
 }
 
-bool IsDBCSLeadByte(int codePage, char ch) {
-	const unsigned char uch = static_cast<unsigned char>(ch);
-	switch (codePage) {
-	case 932:
-		return ((uch >= 0x81) && (uch <= 0x9F)) || ((uch >= 0xE0) && (uch <= 0xEF));
-	case 936:
-	case 950:
-		return (uch >= 0x81) && (uch <= 0xFE);
-	}
-	return false;
-}
-
-void SleepMilliseconds(int sleepTime) {
+void SleepMilliseconds(int sleepTime) noexcept {
 	snooze(sleepTime * 1000LL);
 }
 

@@ -13,6 +13,9 @@
 #include <ctime>
 #include <clocale>
 
+#include <stdexcept>
+#include <utility>
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
@@ -21,6 +24,7 @@
 #include <set>
 #include <optional>
 #include <algorithm>
+#include <ranges>
 #include <memory>
 #include <chrono>
 #include <atomic>
@@ -28,12 +32,10 @@
 
 #include <fcntl.h>
 
-#include "ILexer.h"
-
 #include "ScintillaTypes.h"
 #include "ScintillaMessages.h"
 #include "ScintillaCall.h"
-
+#include "ILexer.h"
 #include "Scintilla.h"
 #include "SciLexer.h"
 #include "Lexilla.h"
@@ -79,7 +81,7 @@ void SciTEBase::SetImportMenu() {
 			if (importFiles[stackPos].IsSet()) {
 				GUI::gui_string entry = localiser.Text("Open");
 				entry += GUI_TEXT(" ");
-				entry += importFiles[stackPos].Name().AsInternal();
+				entry += importFiles[stackPos].Name().AsText();
 				SetMenuItem(menuOptions, IMPORT_START + stackPos, itemID, entry.c_str());
 			}
 		}
@@ -95,14 +97,14 @@ void SciTEBase::ImportMenu(int pos) {
 }
 
 void SciTEBase::SetLanguageMenu() {
-	for (int i = 0; i < 100; i++) {
+	for (int i = 0; i < maxLanguages; i++) {
 		DestroyMenuItem(menuLanguage, languageCmdID + i);
 	}
 	for (unsigned int item = 0; item < languageMenu.size(); item++) {
 		const int itemID = languageCmdID + item;
-		const GUI::gui_string entry = localiser.Text(languageMenu[item].menuItem.c_str());
+		const GUI::gui_string entry = localiser.Text(languageMenu[item].menuItem);
 		const GUI::gui_string menuKey = GUI::StringFromUTF8(languageMenu[item].menuKey);
-		if (entry.size() && entry[0] != '#') {
+		if (!entry.empty() && entry[0] != '#') {
 			SetMenuItem(menuLanguage, item, itemID, entry.c_str(), menuKey.c_str());
 		}
 	}
@@ -126,6 +128,9 @@ void SciTEBase::ReadEnvironment() {
 		const auto [key, value] = ViewSplit(*e, '=');
 		propsPlatform.Set(key, value);
 	}
+
+	propsPlatform.SetPath("SciteDefaultHome", GetSciteDefaultHome());
+	propsPlatform.SetPath("SciteUserHome", GetSciteUserHome());
 }
 
 /**
@@ -193,7 +198,7 @@ void SciTEBase::ReadDirectoryPropFile() {
 	propsDirectory.SetPath("FileExt", filePath.Extension());
 	propsDirectory.SetPath("FileNameExt", FileNameExt());
 
-	if (props.GetInt("properties.directory.enable") != 0) {
+	if (propsUser.GetInt("properties.directory.enable") != 0) {
 		const FilePath propfile = GetDirectoryPropertiesFileName();
 		const FilePath propfileDirectory = propfile.Directory();
 		const GUI::gui_string relPath = propfileDirectory.RelativePathTo(filePath);
@@ -205,6 +210,8 @@ void SciTEBase::ReadDirectoryPropFile() {
 	} else {
 		propsDirectory.SetPath("RelativePath", filePath.Name());
 	}
+	propsDirectory.Unset("SciteDefaultHome");
+	propsDirectory.Unset("SciteUserHome");
 }
 
 /**
@@ -218,7 +225,11 @@ void SciTEBase::ReadLocalPropFile() {
 	FilePath propfile = GetLocalPropertiesFileName();
 
 	propsLocal.Clear();
-	propsLocal.Read(propfile, propfile.Directory(), filter, nullptr, 0);
+	if (propsUser.GetInt("properties.local.enable", 1) != 0) {
+		propsLocal.Read(propfile, propfile.Directory(), filter, nullptr, 0);
+		propsLocal.Unset("SciteDefaultHome");
+		propsLocal.Unset("SciteUserHome");
+	}
 
 	props.Set("Chrome", "#C0C0C0");
 	props.Set("ChromeHighlight", "#FFFFFF");
@@ -232,7 +243,7 @@ void SciTEBase::ReadLocalPropFile() {
 
 SA::Colour ColourOfProperty(const PropSetFile &props, const char *key, SA::Colour colourDefault) {
 	std::string colour = props.GetExpandedString(key);
-	if (colour.length()) {
+	if (!colour.empty()) {
 		return ColourFromString(colour);
 	}
 	return colourDefault;
@@ -240,7 +251,7 @@ SA::Colour ColourOfProperty(const PropSetFile &props, const char *key, SA::Colou
 
 SA::ColourAlpha ColourAlphaOfProperty(const PropSetFile &props, const char *key, SA::ColourAlpha colourDefault) {
 	std::string colour = props.GetExpandedString(key);
-	if (colour.length()) {
+	if (!colour.empty()) {
 		return ColourAlphaFromString(colour);
 	}
 	return colourDefault;
@@ -250,7 +261,7 @@ namespace {
 
 void OptionalSetColour(GUI::ScintillaWindow &scintilla, SA::Element element, const PropSetFile &props, const char *key) {
 	std::string colour = props.GetExpandedString(key);
-	if (colour.length()) {
+	if (!colour.empty()) {
 		const SA::Colour colourElement = ColourAlphaFromString(colour);
 		scintilla.SetElementColour(element, colourElement);
 	} else {
@@ -287,35 +298,6 @@ void SciTEBase::SetElementColour(SA::Element element, const char *key) {
 	OptionalSetColour(wOutput, element, props, key);
 }
 
-/**
- * Put the next property item from the given property string
- * into the buffer pointed by @a pPropItem.
- * @return NULL if the end of the list is met, else, it points to the next item.
- */
-const char *SciTEBase::GetNextPropItem(
-	const char *pStart,	/**< the property string to parse for the first call,
-						 * pointer returned by the previous call for the following. */
-	char *pPropItem,	///< pointer on a buffer receiving the requested prop item
-	size_t maxLen) noexcept {	///< size of the above buffer
-	ptrdiff_t size = maxLen - 1;
-
-	*pPropItem = '\0';
-	if (!pStart) {
-		return nullptr;
-	}
-	const char *pNext = strchr(pStart, ',');
-	if (pNext) {	// Separator is found
-		if (size > pNext - pStart) {
-			// Found string fits in buffer
-			size = pNext - pStart;
-		}
-		pNext++;
-	}
-	strncpy(pPropItem, pStart, size);
-	pPropItem[size] = '\0';
-	return pNext;
-}
-
 StyleDefinition SciTEBase::StyleDefinitionFor(int style) {
 	const std::string ssDefault = props.GetExpandedString(StyleName("*", style));
 	std::string ss = props.GetExpandedString(StyleName(language, style));
@@ -347,11 +329,13 @@ void SciTEBase::SetOneStyle(GUI::ScintillaWindow &win, int style, std::string_vi
 		win.StyleSetItalic(style, sd.italics);
 	if (sd.specified & StyleDefinition::sdWeight)
 		win.StyleSetWeight(style, sd.weight);
+	if (sd.specified & StyleDefinition::sdStretch)
+		win.StyleSetStretch(style, sd.stretch);
 	if (sd.specified & StyleDefinition::sdFont) {
 		win.StyleSetFont(style, sd.font.c_str());
 		bool inMonospacedList = !monospacedList.empty() && (monospacedList.back() == "*");
 		if (!inMonospacedList) {
-			inMonospacedList = std::find(monospacedList.begin(), monospacedList.end(), sd.font) != monospacedList.end();
+			inMonospacedList = std::ranges::find(monospacedList, sd.font) != monospacedList.end();
 		}
 		win.StyleSetCheckMonospaced(style, inMonospacedList);
 	}
@@ -381,7 +365,7 @@ void SciTEBase::SetStyleBlock(GUI::ScintillaWindow &win, const char *lang, int s
 		if (style != StyleDefault) {
 			const std::string key = StyleName(lang, style-start);
 			std::string sval = props.GetExpandedString(key);
-			if (sval.length()) {
+			if (!sval.empty()) {
 				SetOneStyle(win, style, sval);
 			}
 		}
@@ -420,27 +404,24 @@ void SciTEBase::SetMarkerFromProperty(GUI::ScintillaWindow &win, int marker, con
 }
 
 std::string SciTEBase::ExtensionFileName() const {
-	if (CurrentBufferConst()->overrideExtension.length()) {
+	if (!CurrentBufferConst()->overrideExtension.empty()) {
 		return CurrentBufferConst()->overrideExtension;
-	} else {
-		FilePath name = FileNameExt();
-		if (name.IsSet()) {
-#if !defined(GTK)
-			// Force extension to lower case
-			std::string extension = name.Extension().AsUTF8();
-			if (extension.empty()) {
-				return name.AsUTF8();
-			} else {
-				LowerCaseAZ(extension);
-				return name.BaseName().AsUTF8() + "." + extension;
-			}
-#else
-			return name.AsUTF8();
-#endif
-		} else {
-			return props.GetString("default.file.ext");
-		}
 	}
+	const FilePath name = FileNameExt();
+	if (name.IsSet()) {
+#if !defined(GTK)
+		// Force extension to lower case
+		std::string extension = name.Extension().AsUTF8();
+		if (extension.empty()) {
+			return name.AsUTF8();
+		}
+		LowerCaseAZ(extension);
+		return name.BaseName().AsUTF8() + "." + extension;
+#else
+		return name.AsUTF8();
+#endif
+	}
+	return props.GetString("default.file.ext");
 }
 
 void SciTEBase::ForwardPropertyToEditor(const char *key) {
@@ -463,18 +444,18 @@ void SciTEBase::DefineMarker(SA::MarkerOutline marker, SA::MarkerSymbol markerTy
 void SciTEBase::ReadAPI(const std::string &fileNameForExtension) {
 	std::string sApiFileNames = props.GetNewExpandString("api.",
 				    fileNameForExtension);
-	if (sApiFileNames.length() > 0) {
+	if (!sApiFileNames.empty()) {
 		std::vector<std::string> vApiFileNames = StringSplit(sApiFileNames, ';');
-		std::vector<char> data;
+		std::string data;
 
 		// Load files into data
 		for (const std::string &vApiFileName : vApiFileNames) {
 			std::string contents = FilePath(GUI::StringFromUTF8(vApiFileName)).Read();
-			data.insert(data.end(), contents.begin(), contents.end());
+			data.append(contents);
 		}
 
 		// Initialise apis
-		if (data.size() > 0) {
+		if (!data.empty()) {
 			apis.Set(data);
 		}
 	}
@@ -484,17 +465,19 @@ std::string SciTEBase::FindLanguageProperty(const char *pattern, const char *def
 	std::string key = pattern;
 	Substitute(key, "*", language);
 	std::string ret = props.GetExpandedString(key);
-	if (ret == "")
+	if (ret.empty())
 		ret = props.GetExpandedString(pattern);
-	if (ret == "")
+	if (ret.empty())
 		ret = defaultValue;
 	return ret;
 }
 
+namespace {
+
 /**
  * A list of all the properties that should be forwarded to Scintilla lexers.
  */
-static const char *propertiesToForward[] = {
+const char *propertiesToForward[] = {
 	"fold.scintillua.by.indentation",
 	"fold.scintillua.line.groups",
 	"fold.scintillua.on.zero.sum.lines",
@@ -546,6 +529,7 @@ static const char *propertiesToForward[] = {
 	"fold.fsharp.comment.stream",
 	"fold.fsharp.imports",
 	"fold.fsharp.preprocessor",
+	"fold.fsharp.quotes",
 	"fold.gdscript.quotes",
 	"fold.haskell.imports",
 	"fold.html",
@@ -577,9 +561,20 @@ static const char *propertiesToForward[] = {
 	"lexer.as.comment.character",
 	"lexer.asm.comment.delimiter",
 	"lexer.baan.styling.within.preprocessor",
+	"lexer.bash.command.substitution",
+	"lexer.bash.nested.backticks",
+	"lexer.bash.special.parameter",
+	"lexer.bash.styling.inside.backticks",
+	"lexer.bash.styling.inside.heredoc",
+	"lexer.bash.styling.inside.parameter",
+	"lexer.bash.styling.inside.string",
 	"lexer.caml.magic",
 	"lexer.cpp.allow.dollars",
+	"lexer.cpp.allow.hashes",
 	"lexer.cpp.backquoted.strings",
+	"lexer.cpp.continuation.only.in.strings",
+	"lexer.cpp.digit.separator",
+	"lexer.cpp.enable.preprocessor",
 	"lexer.cpp.escape.sequence",
 	"lexer.cpp.hashquoted.strings",
 	"lexer.cpp.track.preprocessor",
@@ -593,6 +588,7 @@ static const char *propertiesToForward[] = {
 	"lexer.edifact.highlight.un.all",
 	"lexer.errorlist.escape.sequences",
 	"lexer.errorlist.value.separate",
+	"lexer.escseq.colour.text",
 	"lexer.flagship.styling.within.preprocessor",
 	"lexer.gdscript.keywords2.no.sub.identifiers",
 	"lexer.gdscript.literals.binary",
@@ -604,6 +600,8 @@ static const char *propertiesToForward[] = {
 	"lexer.haskell.allow.quotes",
 	"lexer.haskell.cpp",
 	"lexer.haskell.import.safe",
+	"lexer.html.allow.asp",
+	"lexer.html.allow.php",
 	"lexer.html.django",
 	"lexer.html.mako",
 	"lexer.json.allow.comments",
@@ -622,10 +620,13 @@ static const char *propertiesToForward[] = {
 	"lexer.python.literals.binary",
 	"lexer.python.strings.b",
 	"lexer.python.strings.f",
+	"lexer.python.strings.f.pep.701",
 	"lexer.python.strings.over.newline",
+	"lexer.python.strings.t",
 	"lexer.python.strings.u",
 	"lexer.python.unicode.identifiers",
 	"lexer.r.escape.sequence",
+	"lexer.r.unicode.identifiers",
 	"lexer.rust.fold.at.else",
 	"lexer.sql.allow.dotted.word",
 	"lexer.sql.backticks.identifier",
@@ -634,6 +635,7 @@ static const char *propertiesToForward[] = {
 	"lexer.tex.comment.process",
 	"lexer.tex.interface.default",
 	"lexer.tex.use.keywords",
+	"lexer.vb.strings.multiline",
 	"lexer.verilog.allupperkeywords",
 	"lexer.verilog.fold.preprocessor.else",
 	"lexer.verilog.portstyling",
@@ -641,6 +643,8 @@ static const char *propertiesToForward[] = {
 	"lexer.verilog.update.preprocessor",
 	"lexer.visualprolog.backquoted.strings",
 	"lexer.visualprolog.verbatim.strings",
+	"lexer.xml.allow.asp",
+	"lexer.xml.allow.php",
 	"lexer.xml.allow.scripts",
 	"nsis.ignorecase",
 	"nsis.uservars",
@@ -655,7 +659,7 @@ static const char *propertiesToForward[] = {
 };
 
 /* XPM */
-static const char *bookmarkBluegem[] = {
+const char *bookmarkBluegem[] = {
 /* width height num_colors chars_per_pixel */
 "    15    15      64            1",
 /* colors */
@@ -741,16 +745,17 @@ static const char *bookmarkBluegem[] = {
 "    1GdddG1    "
 };
 
+}
+
 std::string SciTEBase::GetFileNameProperty(const char *name) {
 	std::string namePlusDot = name;
 	namePlusDot.append(".");
 	std::string valueForFileName = props.GetNewExpandString(namePlusDot,
 				       ExtensionFileName());
-	if (valueForFileName.length() != 0) {
+	if (!valueForFileName.empty()) {
 		return valueForFileName;
-	} else {
-		return props.GetString(name);
 	}
+	return props.GetString(name);
 }
 
 void SciTEBase::SetRepresentations() {
@@ -816,7 +821,7 @@ void SciTEBase::ReadProperties() {
 	Lexilla::Load(lexillaPath.empty() ? "." : lexillaPath);
 
 	std::vector<std::string> libraryProperties = Lexilla::LibraryProperties();
-	for (std::string property : libraryProperties) {
+	for (const std::string &property : libraryProperties) {
 		std::string key("lexilla.context.");
 		key += property;
 		std::string value = props.GetExpandedString(key);
@@ -834,8 +839,12 @@ void SciTEBase::ReadProperties() {
 	}
 	const std::string languageCurrent = wEditor.LexerLanguage();
 	if (language != languageCurrent) {
-		if (StartsWith(language, "script_")) {
-			wEditor.SetILexer(nullptr);
+		if (language.starts_with("script_")) {
+			if (propsUser.GetInt("allow.script.lexer")) {
+				wEditor.SetILexer(nullptr);
+			} else {
+				wEditor.SetILexer(Lexilla::MakeLexer("null"));
+			}
 		} else {
 			Scintilla::ILexer5 *plexer = Lexilla::MakeLexer(language);
 			wEditor.SetILexer(plexer);
@@ -875,7 +884,7 @@ void SciTEBase::ReadProperties() {
 			ssSubStylesKey += ".";
 			ssSubStylesKey += sStyleBase;
 			std::string ssNumber = props.GetNewExpandString(ssSubStylesKey);
-			int subStyleIdentifiers = atoi(ssNumber.c_str());
+			int subStyleIdentifiers = IntegerFromString(ssNumber, 0);
 
 			int subStyleIdentifiersStart = 0;
 			if (subStyleIdentifiers) {
@@ -921,11 +930,11 @@ void SciTEBase::ReadProperties() {
 
 	props.SetPath("AbbrevPath", pathAbbreviations);
 
-	const SA::Technology tech = static_cast<SA::Technology>(props.GetInt("technology"));
+	const SA::Technology tech = props.GetEnum("technology", SA::Technology::Default);
 	wEditor.SetTechnology(tech);
 	wOutput.SetTechnology(tech);
 
-	const SA::Bidirectional bidirectional = static_cast<SA::Bidirectional>(props.GetInt("bidirectional"));
+	const SA::Bidirectional bidirectional = props.GetEnum("bidirectional", SA::Bidirectional::Disabled);
 	wEditor.SetBidirectional(bidirectional);
 	wOutput.SetBidirectional(bidirectional);
 
@@ -938,7 +947,7 @@ void SciTEBase::ReadProperties() {
 	const int outputCodePage = props.GetInt("output.code.page", codePage);
 	wOutput.SetCodePage(outputCodePage);
 
-	characterSet = static_cast<SA::CharacterSet>(props.GetInt("character.set", static_cast<int>(SA::CharacterSet::Default)));
+	characterSet = props.GetEnum("character.set", SA::CharacterSet::Default);
 
 	SetRepresentations();
 
@@ -951,16 +960,16 @@ void SciTEBase::ReadProperties() {
 #endif
 
 	std::string imeInteraction = props.GetString("ime.interaction");
-	if (imeInteraction.length()) {
+	if (!imeInteraction.empty()) {
 		CallChildren(SA::Message::SetIMEInteraction, props.GetInt("ime.interaction", static_cast<int>(SA::IMEInteraction::Windowed)));
 	}
 	imeAutoComplete = props.GetInt("ime.autocomplete", 0) == 1;
 
-	const SA::Accessibility accessibility = static_cast<SA::Accessibility>(props.GetInt("accessibility", 1));
+	const SA::Accessibility accessibility = props.GetEnum("accessibility", SA::Accessibility::Enabled);
 	wEditor.SetAccessibility(accessibility);
 	wOutput.SetAccessibility(accessibility);
 
-	wrapStyle = static_cast<SA::Wrap>(props.GetInt("wrap.style", static_cast<int>(SA::Wrap::Word)));
+	wrapStyle = props.GetEnum("wrap.style", SA::Wrap::Word);
 
 	CallChildren(SA::Message::SetMouseSelectionRectangularSwitch, props.GetInt("selection.rectangular.switch.mouse", 0));
 	CallChildren(SA::Message::SetMultipleSelection, props.GetInt("selection.multiple", 1));
@@ -974,7 +983,7 @@ void SciTEBase::ReadProperties() {
 	SetElementColour(SA::Element::Caret, "caret.fore");
 	SetElementColour(SA::Element::CaretAdditional, "caret.additional.fore");
 
-	const SA::CaretStyle caretStyle = static_cast<SA::CaretStyle>(props.GetInt("caret.style", static_cast<int>(SA::CaretStyle::Line)));
+	const SA::CaretStyle caretStyle = props.GetEnum("caret.style", SA::CaretStyle::Line);
 	wEditor.SetCaretStyle(caretStyle);
 	wOutput.SetCaretStyle(caretStyle);
 	wEditor.SetCaretWidth(props.GetInt("caret.width", 1));
@@ -983,14 +992,14 @@ void SciTEBase::ReadProperties() {
 	const std::string caretLineLayer = props.GetExpandedString("caret.line.layer");
 	if (caretLineLayer.empty()) {
 		std::string caretLineBack = props.GetExpandedString("caret.line.back");
-		if (caretLineBack.length()) {
+		if (!caretLineBack.empty()) {
 			wEditor.SetCaretLineVisible(true);
 			wEditor.SetCaretLineBack(ColourFromString(caretLineBack));
 		} else {
 			wEditor.SetCaretLineVisible(false);
 		}
 		wEditor.SetCaretLineBackAlpha(
-			static_cast<SA::Alpha>(props.GetInt("caret.line.back.alpha", static_cast<int>(SA::Alpha::NoAlpha))));
+			props.GetEnum("caret.line.back.alpha", SA::Alpha::NoAlpha));
 	} else {
 		// New scheme
 		const int layer = IntegerFromString(caretLineLayer, 0);
@@ -1006,19 +1015,20 @@ void SciTEBase::ReadProperties() {
 	alphaIndicator = static_cast<SA::Alpha>(indicatorsAlpha);
 	underIndicator = props.GetInt("indicators.under", 0) == 1;
 
-	closeFind = static_cast<CloseFind>(props.GetInt("find.close.on.find", 1));
+	closeFind = props.GetEnum("find.close.on.find", CloseFind::closeAlways);
 
 	const std::string controlCharSymbol = props.GetString("control.char.symbol");
-	if (controlCharSymbol.length()) {
+	if (!controlCharSymbol.empty()) {
 		wEditor.SetControlCharSymbol(static_cast<unsigned char>(controlCharSymbol[0]));
 	} else {
 		wEditor.SetControlCharSymbol(0);
 	}
 
 	const std::string caretPeriod = props.GetString("caret.period");
-	if (caretPeriod.length()) {
-		wEditor.SetCaretPeriod(atoi(caretPeriod.c_str()));
-		wOutput.SetCaretPeriod(atoi(caretPeriod.c_str()));
+	if (!caretPeriod.empty()) {
+		const int caretPeriodValue = IntegerFromString(caretPeriod, 0);
+		wEditor.SetCaretPeriod(caretPeriodValue);
+		wOutput.SetCaretPeriod(caretPeriodValue);
 	}
 
 	const int caretZoneX = props.GetInt("caret.policy.width", 50);
@@ -1055,8 +1065,7 @@ void SciTEBase::ReadProperties() {
 	wEditor.SetVisiblePolicy(static_cast<SA::VisiblePolicy>(visiblePolicy), visibleLines);
 
 	wEditor.SetEdgeColumn(props.GetInt("edge.column", 0));
-	wEditor.SetEdgeMode(static_cast<SA::EdgeVisualStyle>(
-				    props.GetInt("edge.mode", static_cast<int>(SA::EdgeVisualStyle::None))));
+	wEditor.SetEdgeMode(props.GetEnum("edge.mode", SA::EdgeVisualStyle::None));
 	wEditor.SetEdgeColour(
 		ColourOfProperty(props, "edge.colour", ColourRGB(0xff, 0xda, 0xda)));
 
@@ -1064,16 +1073,16 @@ void SciTEBase::ReadProperties() {
 	if (selectionLayer.empty()) {
 
 		std::string selFore = props.GetExpandedString("selection.fore");
-		if (selFore.length()) {
+		if (!selFore.empty()) {
 			CallChildren(SA::Message::SetSelFore, 1, ColourFromString(selFore));
 		} else {
 			CallChildren(SA::Message::SetSelFore, 0, 0);
 		}
 		std::string selBack = props.GetExpandedString("selection.back");
-		if (selBack.length()) {
+		if (!selBack.empty()) {
 			CallChildren(SA::Message::SetSelBack, 1, ColourFromString(selBack));
 		} else {
-			if (selFore.length())
+			if (!selFore.empty())
 				CallChildren(SA::Message::SetSelBack, 0, 0);
 			else	// Have to show selection somehow
 				CallChildren(SA::Message::SetSelBack, 1, ColourRGB(0xC0, 0xC0, 0xC0));
@@ -1083,11 +1092,11 @@ void SciTEBase::ReadProperties() {
 		CallChildren(SA::Message::SetSelAlpha, selectionAlpha);
 
 		std::string selAdditionalFore = props.GetString("selection.additional.fore");
-		if (selAdditionalFore.length()) {
+		if (!selAdditionalFore.empty()) {
 			CallChildren(SA::Message::SetAdditionalSelFore, ColourFromString(selAdditionalFore));
 		}
 		std::string selAdditionalBack = props.GetString("selection.additional.back");
-		if (selAdditionalBack.length()) {
+		if (!selAdditionalBack.empty()) {
 			CallChildren(SA::Message::SetAdditionalSelBack, ColourFromString(selAdditionalBack));
 		}
 		const int selectionAdditionalAlpha = (selectionAlpha == NoAlpha) ? NoAlpha : selectionAlpha / 2;
@@ -1108,13 +1117,13 @@ void SciTEBase::ReadProperties() {
 	}
 
 	foldColour = props.GetExpandedString("fold.margin.colour");
-	if (foldColour.length()) {
+	if (!foldColour.empty()) {
 		CallChildren(SA::Message::SetFoldMarginColour, 1, ColourFromString(foldColour));
 	} else {
 		CallChildren(SA::Message::SetFoldMarginColour, 0, 0);
 	}
 	foldHiliteColour = props.GetExpandedString("fold.margin.highlight.colour");
-	if (foldHiliteColour.length()) {
+	if (!foldHiliteColour.empty()) {
 		CallChildren(SA::Message::SetFoldMarginHiColour, 1, ColourFromString(foldHiliteColour));
 	} else {
 		CallChildren(SA::Message::SetFoldMarginHiColour, 0, 0);
@@ -1142,40 +1151,29 @@ void SciTEBase::ReadProperties() {
 
 	calltipEndDefinition = FindLanguageProperty("calltip.*.end.definition");
 
-	autoCompleteStartCharacters = props.GetExpandedString(
-		Join("autocomplete.", language, ".start.characters"));
-	if (autoCompleteStartCharacters == "")
-		autoCompleteStartCharacters = props.GetExpandedString("autocomplete.*.start.characters");
+	autoCompleteStartCharacters = FindLanguageProperty("autocomplete.*.start.characters");
 	// "" is a quite reasonable value for this setting
 
-	autoCompleteFillUpCharacters = props.GetExpandedString(
-		Join("autocomplete.", language, ".fillups"));
-	if (autoCompleteFillUpCharacters == "")
-		autoCompleteFillUpCharacters =
-			props.GetExpandedString("autocomplete.*.fillups");
+	autoCompleteFillUpCharacters = FindLanguageProperty("autocomplete.*.fillups");
 	wEditor.AutoCSetFillUps(autoCompleteFillUpCharacters.c_str());
 
-	autoCompleteTypeSeparator = props.GetExpandedString(
-		Join("autocomplete.", language, ".typesep"));
-	if (autoCompleteTypeSeparator == "")
-		autoCompleteTypeSeparator =
-			props.GetExpandedString("autocomplete.*.typesep");
-	if (autoCompleteTypeSeparator.length()) {
+	autoCompleteTypeSeparator = FindLanguageProperty("autocomplete.*.typesep");
+	if (!autoCompleteTypeSeparator.empty()) {
 		wEditor.AutoCSetTypeSeparator(
 			static_cast<unsigned char>(autoCompleteTypeSeparator[0]));
 	}
 
-	sval = props.GetNewExpandString("autocomplete.*.ignorecase");
+	sval = FindLanguageProperty("autocomplete.*.ignorecase");
 	autoCompleteIgnoreCase = sval == "1";
-	sval = props.GetNewExpandString(Join("autocomplete.", "*", ".ignorecase"));
-	if (sval != "")
-		autoCompleteIgnoreCase = sval == "1";
 	wEditor.AutoCSetIgnoreCase(autoCompleteIgnoreCase);
 	wOutput.AutoCSetIgnoreCase(true);
 	autoCompleteVisibleItemCount = props.GetInt("autocomplete.visible.item.count", 9);
 
 	const int autoCChooseSingle = props.GetInt("autocomplete.choose.single");
 	wEditor.AutoCSetChooseSingle(autoCChooseSingle);
+
+	const Scintilla::MultiAutoComplete autoCMulti = props.GetEnum("autocomplete.multi", SA::MultiAutoComplete::Once);
+	wEditor.AutoCSetMulti(autoCMulti);
 
 	wEditor.AutoCSetCancelAtStart(false);
 	wEditor.AutoCSetDropRestOfWord(false);
@@ -1192,7 +1190,7 @@ void SciTEBase::ReadProperties() {
 	ReadFontProperties();
 
 	wEditor.SetPrintMagnification(props.GetInt("print.magnification"));
-	wEditor.SetPrintColourMode(static_cast<SA::PrintOption>(props.GetInt("print.colour.mode")));
+	wEditor.SetPrintColourMode(props.GetEnum("print.colour.mode", SA::PrintOption::Normal));
 
 	jobQueue.clearBeforeExecute = props.GetInt("clear.before.execute");
 	jobQueue.timeCommands = props.GetInt("time.commands");
@@ -1211,26 +1209,26 @@ void SciTEBase::ReadProperties() {
 	wEditor.SetMarginWidthN(1, margin ? marginWidth : 0);
 
 	const std::string lineMarginProp = props.GetString("line.margin.width");
-	lineNumbersWidth = atoi(lineMarginProp.c_str());
-	if (lineNumbersWidth == 0)
-		lineNumbersWidth = lineNumbersWidthDefault;
+	lineNumbersWidth = IntegerFromString(lineMarginProp, lineNumbersWidthDefault);
 	lineNumbersExpand = lineMarginProp.find('+') != std::string::npos;
 
 	SetLineNumberWidth();
+
+	const SA::CursorShape marginCursor = props.GetEnum("margin.cursor", SA::CursorShape::ReverseArrow);
+	for (int m=0; m<3; m++) {
+		wEditor.SetMarginCursorN(m, marginCursor);
+	}
 
 	bufferedDraw = props.GetInt("buffered.draw");
 	wEditor.SetBufferedDraw(bufferedDraw);
 	wOutput.SetBufferedDraw(bufferedDraw);
 
-	const SA::PhasesDraw phasesDraw = static_cast<SA::PhasesDraw>(
-			props.GetInt("phases.draw", static_cast<int>(SA::PhasesDraw::Two)));
+	const SA::PhasesDraw phasesDraw = props.GetEnum("phases.draw", SA::PhasesDraw::Two);
 	wEditor.SetPhasesDraw(phasesDraw);
 	wOutput.SetPhasesDraw(phasesDraw);
 
-	wEditor.SetLayoutCache(static_cast<SA::LineCache>(
-				       props.GetInt("cache.layout", static_cast<int>(SA::LineCache::Caret))));
-	wOutput.SetLayoutCache(static_cast<SA::LineCache>(
-				       props.GetInt("output.cache.layout", static_cast<int>(SA::LineCache::Caret))));
+	wEditor.SetLayoutCache(props.GetEnum("cache.layout", SA::LineCache::Caret));
+	wOutput.SetLayoutCache(props.GetEnum("output.cache.layout", SA::LineCache::Caret));
 
 	wEditor.SetLayoutThreads(props.GetInt("threads.layout", 1));
 
@@ -1239,19 +1237,19 @@ void SciTEBase::ReadProperties() {
 
 	wEditor.SetCharsDefault();
 	wordCharacters = props.GetNewExpandString("word.characters.", fileNameForExtension);
-	if (wordCharacters.length()) {
+	if (!wordCharacters.empty()) {
 		wEditor.SetWordChars(wordCharacters.c_str());
 	} else {
 		wordCharacters = "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 	}
 
 	whitespaceCharacters = props.GetNewExpandString("whitespace.characters.", fileNameForExtension);
-	if (whitespaceCharacters.length()) {
+	if (!whitespaceCharacters.empty()) {
 		wEditor.SetWhitespaceChars(whitespaceCharacters.c_str());
 	}
 
 	const std::string viewIndentExamine = GetFileNameProperty("view.indentation.examine");
-	indentExamine = viewIndentExamine.length() ? static_cast<SA::IndentView>(atoi(viewIndentExamine.c_str())) : SA::IndentView::Real;
+	indentExamine = static_cast<SA::IndentView>(IntegerFromString(viewIndentExamine, 1));
 	wEditor.SetIndentationGuides(props.GetInt("view.indentation.guides") ?
 				     indentExamine : SA::IndentView::None);
 
@@ -1261,20 +1259,17 @@ void SciTEBase::ReadProperties() {
 	wEditor.CallTipUseStyle(32);
 
 	std::string useStripTrailingSpaces = props.GetNewExpandString("strip.trailing.spaces.", ExtensionFileName());
-	if (useStripTrailingSpaces.length() > 0) {
-		stripTrailingSpaces = atoi(useStripTrailingSpaces.c_str()) != 0;
-	} else {
-		stripTrailingSpaces = props.GetInt("strip.trailing.spaces") != 0;
-	}
+	stripTrailingSpaces = IntegerFromString(useStripTrailingSpaces, props.GetInt("strip.trailing.spaces")) != 0;
+
 	ensureFinalLineEnd = props.GetInt("ensure.final.line.end") != 0;
 	ensureConsistentLineEnds = props.GetInt("ensure.consistent.line.ends") != 0;
 
 	indentOpening = props.GetInt("indent.opening");
 	indentClosing = props.GetInt("indent.closing");
-	indentMaintain = atoi(props.GetNewExpandString("indent.maintain.", fileNameForExtension).c_str());
+	indentMaintain = IntegerFromString(props.GetNewExpandString("indent.maintain.", fileNameForExtension), 0);
 
 	const std::string lookback = props.GetNewExpandString("statement.lookback.", fileNameForExtension);
-	statementLookback = atoi(lookback.c_str());
+	statementLookback = IntegerFromString(lookback, 0);
 	statementIndent = GetStyleAndWords("statement.indent.");
 	statementEnd = GetStyleAndWords("statement.end.");
 	blockStart = GetStyleAndWords("block.start.");
@@ -1300,19 +1295,17 @@ void SciTEBase::ReadProperties() {
 		}
 	}
 
-	std::vector<std::string> fileSets = StringSplit(props.GetNewExpandString("find.files"), '|');
-	for (const std::string &fileSet : fileSets) {
-		memFiles.Append(fileSet);
-	}
+	const std::vector<std::string> fileSets = StringSplit(props.GetNewExpandString("find.files"), '|');
+	memFiles.AppendList(fileSets);
 
-	wEditor.SetWrapVisualFlags(static_cast<SA::WrapVisualFlag>(props.GetInt("wrap.visual.flags")));
-	wEditor.SetWrapVisualFlagsLocation(static_cast<SA::WrapVisualLocation>(props.GetInt("wrap.visual.flags.location")));
+	wEditor.SetWrapVisualFlags(props.GetEnum("wrap.visual.flags", SA::WrapVisualFlag::None));
+	wEditor.SetWrapVisualFlagsLocation(props.GetEnum("wrap.visual.flags.location", SA::WrapVisualLocation::Default));
 	wEditor.SetWrapStartIndent(props.GetInt("wrap.visual.startindent"));
-	wEditor.SetWrapIndentMode(static_cast<SA::WrapIndentMode>(props.GetInt("wrap.indent.mode")));
+	wEditor.SetWrapIndentMode(props.GetEnum("wrap.indent.mode", SA::WrapIndentMode::Fixed));
 
-	idleStyling = static_cast<SA::IdleStyling>(props.GetInt("idle.styling", static_cast<int>(SA::IdleStyling::None)));
+	idleStyling = props.GetEnum("idle.styling", SA::IdleStyling::None);
 	wEditor.SetIdleStyling(idleStyling);
-	wOutput.SetIdleStyling(static_cast<SA::IdleStyling>(props.GetInt("output.idle.styling", static_cast<int>(SA::IdleStyling::None))));
+	wOutput.SetIdleStyling(props.GetEnum("output.idle.styling", SA::IdleStyling::None));
 
 	if (props.GetInt("os.x.home.end.keys")) {
 		AssignKey(SA::Keys::Home, SA::KeyMod::Norm, SCI_SCROLLTOSTART);
@@ -1357,7 +1350,7 @@ void SciTEBase::ReadProperties() {
 
 	SetToolsMenu();
 
-	wEditor.SetFoldFlags(static_cast<SA::FoldFlag>(props.GetInt("fold.flags")));
+	wEditor.SetFoldFlags(props.GetEnum("fold.flags", SA::FoldFlag::None));
 
 	// To put the folder markers in the line number region
 	//wEditor.SetMarginMaskN(0, SC_MASK_FOLDERS);
@@ -1380,6 +1373,11 @@ void SciTEBase::ReadProperties() {
 		// insert and delete events.
 	}
 
+	const SA::UndoSelectionHistoryOption undoSelectionHistory =
+		props.GetEnum("undo.selection.history", SA::UndoSelectionHistoryOption::Enabled);
+	wEditor.SetUndoSelectionHistory(undoSelectionHistory);
+	wOutput.SetUndoSelectionHistory(undoSelectionHistory);
+
 	// Create a margin column for the folding symbols
 	wEditor.SetMarginTypeN(2, SA::MarginType::Symbol);
 
@@ -1393,7 +1391,7 @@ void SciTEBase::ReadProperties() {
 	// Define foreground (outline) and background (fill) colour of folds
 	const int foldSymbols = props.GetInt("fold.symbols");
 	std::string foldFore = props.GetExpandedString("fold.fore");
-	if (foldFore.length() == 0) {
+	if (foldFore.empty()) {
 		// Set default colour for outline
 		switch (foldSymbols) {
 		case 0: // Arrows
@@ -1414,7 +1412,7 @@ void SciTEBase::ReadProperties() {
 
 	std::string foldBack = props.GetExpandedString("fold.back");
 	// Set default colour for fill
-	if (foldBack.length() == 0) {
+	if (foldBack.empty()) {
 		switch (foldSymbols) {
 		case 0:
 		case 1:
@@ -1436,10 +1434,10 @@ void SciTEBase::ReadProperties() {
 
 	const int foldStrokeWidth = props.GetInt("fold.stroke.width", 100);
 	// Isolated and connected fold markers use foreground and background colours differently
-	MarkerAppearance isolated {
+	const MarkerAppearance isolated {
 		colourFoldFore, colourFoldBack, colourFoldBlockHighlight, foldStrokeWidth
 	};
-	MarkerAppearance connected {
+	const MarkerAppearance connected {
 		colourFoldBack, colourFoldFore, colourFoldBlockHighlight, foldStrokeWidth
 	};
 	switch (foldSymbols) {
@@ -1495,14 +1493,13 @@ void SciTEBase::ReadProperties() {
 			      ColourAlphaOfProperty(props, "bookmark.fore", ColourRGBA(0xbe, 0, 0)));
 	wEditor.MarkerSetBackTranslucent(markerBookmark,
 			      ColourAlphaOfProperty(props, "bookmark.back", ColourRGBA(0xe2, 0x40, 0x40)));
-	wEditor.MarkerSetAlpha(markerBookmark,
-			       static_cast<SA::Alpha>(props.GetInt("bookmark.alpha", static_cast<int>(SA::Alpha::NoAlpha))));
+	wEditor.MarkerSetAlpha(markerBookmark, props.GetEnum("bookmark.alpha", SA::Alpha::NoAlpha));
 	wEditor.MarkerSetStrokeWidth(markerBookmark, props.GetInt("bookmark.stroke.width", 100));
 
 	const std::string bookMarkXPM = props.GetString("bookmark.pixmap");
-	if (bookMarkXPM.length()) {
+	if (!bookMarkXPM.empty()) {
 		wEditor.MarkerDefinePixmap(markerBookmark, bookMarkXPM.c_str());
-	} else if (props.GetString("bookmark.fore").length()) {
+	} else if (!props.GetString("bookmark.fore").empty()) {
 		wEditor.MarkerDefine(markerBookmark, static_cast<SA::MarkerSymbol>(
 					     props.GetInt("bookmark.symbol", static_cast<int>(SA::MarkerSymbol::Bookmark))));
 	} else {
@@ -1526,7 +1523,7 @@ void SciTEBase::ReadProperties() {
 	wOutput.SetHScrollBar(props.GetInt("output.horizontal.scrollbar", 1));
 
 	wEditor.SetEndAtLastLine(props.GetInt("end.at.last.line", 1));
-	wEditor.SetCaretSticky(static_cast<SA::CaretSticky>(props.GetInt("caret.sticky", 0)));
+	wEditor.SetCaretSticky(props.GetEnum("caret.sticky", SA::CaretSticky::Off));
 
 	// Clear all previous indicators.
 	wEditor.SetIndicatorCurrent(indicatorHighlightCurrentWord);
@@ -1542,10 +1539,10 @@ void SciTEBase::ReadProperties() {
 	if (currentWordHighlight.isEnabled) {
 		const std::string highlightCurrentWordIndicatorString = props.GetExpandedString("highlight.current.word.indicator");
 		IndicatorDefinition highlightCurrentWordIndicator(highlightCurrentWordIndicatorString);
-		if (highlightCurrentWordIndicatorString.length() == 0) {
+		if (highlightCurrentWordIndicatorString.empty()) {
 			highlightCurrentWordIndicator.style = SA::IndicatorStyle::RoundBox;
 			std::string highlightCurrentWordColourString = props.GetExpandedString("highlight.current.word.colour");
-			if (highlightCurrentWordColourString.length() == 0) {
+			if (highlightCurrentWordColourString.empty()) {
 				// Set default colour for highlight.
 				highlightCurrentWordColourString = "#A0A000";
 			}
@@ -1578,24 +1575,31 @@ void SciTEBase::ReadProperties() {
 	ReadEditorConfig(fileNameForExtension);
 
 	if (extender) {
-		FilePath defaultDir = GetDefaultDirectory();
-		FilePath scriptPath;
-
 		// Check for an extension script
-		GUI::gui_string extensionFile = GUI::StringFromUTF8(
-							props.GetNewExpandString("extension.", fileNameForExtension));
-		if (extensionFile.length()) {
-			// find file in local directory
-			FilePath docDir = filePath.Directory();
-			if (Exists(docDir.AsInternal(), extensionFile.c_str(), &scriptPath)) {
-				// Found file in document directory
-				extender->Load(scriptPath.AsUTF8().c_str());
-			} else if (Exists(defaultDir.AsInternal(), extensionFile.c_str(), &scriptPath)) {
-				// Found file in global directory
-				extender->Load(scriptPath.AsUTF8().c_str());
-			} else if (Exists(GUI_TEXT(""), extensionFile.c_str(), &scriptPath)) {
-				// Found as completely specified file name
-				extender->Load(scriptPath.AsUTF8().c_str());
+		const int allowLocalScript = propsUser.GetInt("allow.local.script");
+		std::string extensionScript;
+		if (allowLocalScript) {
+			extensionScript = props.GetNewExpandString("extension.", fileNameForExtension);
+		} else {
+			extensionScript = propsUser.GetNewExpandString("extension.", fileNameForExtension);
+		}
+		const GUI::gui_string extensionFile = GUI::StringFromUTF8(extensionScript);
+		if (!extensionFile.empty()) {
+			std::optional<FilePath> scriptPath;
+			if (allowLocalScript) {
+				// Find file in document directory
+				scriptPath = FindPath(extensionFile, filePath.Directory());
+			}
+			if (!scriptPath) {
+				// Find file in global directory
+				scriptPath = FindPath(extensionFile, GetDefaultDirectory());
+				if (!scriptPath) {
+					// Find as completely specified file name
+					scriptPath = FindPath(extensionFile, {});
+				}
+			}
+			if (scriptPath) {
+				extender->Load(scriptPath->AsUTF8().c_str());
 			}
 		}
 	}
@@ -1668,12 +1672,13 @@ void SciTEBase::ReadEditorConfig(const std::string &fileNameForExtension) {
 				ensureFinalLineEnd = pss.second == "true";
 			}
 		} catch (std::invalid_argument &) {
-			std::string diagnostic = "Invalid argument in .editorconfig '";
+			std::string diagnostic;
+			diagnostic += "Invalid argument in .editorconfig '";
 			diagnostic += pss.first;
 			diagnostic += "=";
 			diagnostic += pss.second;
 			diagnostic += "'.\n";
-			OutputAppendString(diagnostic.c_str());
+			OutputAppendString(diagnostic);
 			SetOutputVisibility(true);
 		}
 	}
@@ -1726,16 +1731,14 @@ void SciTEBase::ReadFontProperties() {
 	const std::string monospaceFonts = props.GetExpandedString("font.monospaced.list");
 	monospacedList = StringSplit(monospaceFonts, ';');
 
-	const char *languageName = language.c_str();
-
-	if (StartsWith(languageName, "scintillua.") && language.length() < 240) {
-		SetScintilluaStyles(wEditor, props, languageName);
+	if (language.starts_with("scintillua.") && language.length() < 240) {
+		SetScintilluaStyles(wEditor, props, language.c_str());
 	}
 
 	// Set styles
 	// For each window set the global default style, then the language default style, then the other global styles, then the other language styles
 
-	const SA::FontQuality fontQuality = static_cast<SA::FontQuality>(props.GetInt("font.quality"));
+	const SA::FontQuality fontQuality = props.GetEnum("font.quality", SA::FontQuality::QualityDefault);
 	wEditor.SetFontQuality(fontQuality);
 	wOutput.SetFontQuality(fontQuality);
 
@@ -1752,20 +1755,20 @@ void SciTEBase::ReadFontProperties() {
 	SetOneStyle(wEditor, StyleDefault, sval);
 	SetOneStyle(wOutput, StyleDefault, sval);
 
-	sval = props.GetExpandedString(StyleName(languageName, StyleDefault));
+	sval = props.GetExpandedString(StyleName(language, StyleDefault));
 	SetOneStyle(wEditor, StyleDefault, sval);
 
 	wEditor.StyleClearAll();
 
 	SetStyleFor(wEditor, "*");
-	SetStyleFor(wEditor, languageName);
+	SetStyleFor(wEditor, language.c_str());
 	if (props.GetInt("error.inline")) {
 		wEditor.ReleaseAllExtendedStyles();
 		diagnosticStyleStart = wEditor.AllocateExtendedStyles(diagnosticStyles);
 		SetStyleBlock(wEditor, "error", diagnosticStyleStart, diagnosticStyleStart+diagnosticStyles-1);
 	}
 
-	const int diffToSecondary = static_cast<int>(wEditor.DistanceToSecondaryStyles());
+	const int diffToSecondary = wEditor.DistanceToSecondaryStyles();
 	for (const unsigned char subStyleBase : subStyleBases) {
 		const int subStylesStart = wEditor.SubStylesStart(subStyleBase);
 		const int subStylesLength = wEditor.SubStylesLength(subStyleBase);
@@ -1842,7 +1845,7 @@ GUI::gui_string Localization::Text(std::string_view sv, bool retainIfNotFound) c
 	LowerCaseAZ(translation);
 	Substitute(translation, "\n", "\\n");
 	translation = GetString(translation);
-	if (translation.length()) {
+	if (!translation.empty()) {
 		if (ellipseIndicator)
 			translation += sEllipse;
 		if (utfEllipseIndicator)
@@ -1867,20 +1870,23 @@ GUI::gui_string Localization::Text(std::string_view sv, bool retainIfNotFound) c
 	} else {
 		translation = missing;
 	}
-	if ((translation.length() > 0) || !retainIfNotFound) {
+	if ((!translation.empty()) || !retainIfNotFound) {
 		return GUI::StringFromUTF8(translation);
 	}
 	return GUI::StringFromUTF8(std::string(sv));
 }
 
-GUI::gui_string SciTEBase::LocaliseMessage(const char *s, const GUI::gui_char *param0, const GUI::gui_char *param1, const GUI::gui_char *param2) {
+GUI::gui_string SciTEBase::LocaliseMessage(std::string_view s, std::optional<GUI::gui_string_view> param0, std::optional<GUI::gui_string_view> param1, std::optional<GUI::gui_string_view> param2) {
 	GUI::gui_string translation = localiser.Text(s);
-	if (param0)
-		Substitute(translation, GUI_TEXT("^0"), param0);
-	if (param1)
-		Substitute(translation, GUI_TEXT("^1"), param1);
-	if (param2)
-		Substitute(translation, GUI_TEXT("^2"), param2);
+	if (param0) {
+		Substitute(translation, GUI_TEXT("^0"), *param0);
+	}
+	if (param1) {
+		Substitute(translation, GUI_TEXT("^1"), *param1);
+	}
+	if (param2) {
+		Substitute(translation, GUI_TEXT("^2"), *param2);
+	}
 	return translation;
 }
 
@@ -1888,7 +1894,7 @@ void SciTEBase::ReadLocalization() {
 	localiser.Clear();
 	GUI::gui_string title = GUI_TEXT("locale.properties");
 	const std::string localeProps = props.GetExpandedString("locale.properties");
-	if (localeProps.length()) {
+	if (!localeProps.empty()) {
 		title = GUI::StringFromUTF8(localeProps);
 	}
 	FilePath propdir = GetSciteDefaultHome();
@@ -1923,7 +1929,7 @@ void SciTEBase::ReadPropertiesInitial() {
 	wOutput.SetWrapMode(wrapOutput ? wrapStyle : SA::Wrap::None);
 
 	std::string menuLanguageProp = props.GetExpandedString("menu.language");
-	std::replace(menuLanguageProp.begin(), menuLanguageProp.end(), '|', '\0');
+	std::ranges::replace(menuLanguageProp, '|', '\0');
 	const char *sMenuLanguage = menuLanguageProp.c_str();
 	while (*sMenuLanguage) {
 		LanguageMenuItem lmi;
@@ -1939,9 +1945,9 @@ void SciTEBase::ReadPropertiesInitial() {
 
 	// load the user defined short cut props
 	std::string shortCutProp = props.GetNewExpandString("user.shortcuts");
-	if (shortCutProp.length()) {
-		const size_t pipes = std::count(shortCutProp.begin(), shortCutProp.end(), '|');
-		std::replace(shortCutProp.begin(), shortCutProp.end(), '|', '\0');
+	if (!shortCutProp.empty()) {
+		const size_t pipes = std::ranges::count(shortCutProp, '|');
+		std::ranges::replace(shortCutProp, '|', '\0');
 		const char *sShortCutProp = shortCutProp.c_str();
 		for (size_t item = 0; item < pipes/2; item++) {
 			ShortcutItem sci;
@@ -2014,7 +2020,7 @@ void SciTEBase::OpenProperties(int propsFile) {
 		break;
 	case IDM_OPENLUAEXTERNALFILE: {
 			GUI::gui_string extlua = GUI::StringFromUTF8(props.GetExpandedString("ext.lua.startup.script"));
-			if (extlua.length()) {
+			if (!extlua.empty()) {
 				Open(extlua, ofQuiet);
 			}
 			break;
@@ -2046,5 +2052,5 @@ int SciTEBase::GetMenuCommandAsInt(const std::string &commandName) {
 	}
 
 	// Otherwise we might have entered a number as command to access a "SCI_" command
-	return atoi(commandName.c_str());
+	return IntegerFromString(commandName, 0);
 }

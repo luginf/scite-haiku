@@ -5,9 +5,11 @@
 // Copyright 1998-2001 by Neil Hodgson <neilh@scintilla.org>
 // The License.txt file describes the conditions under which this software may be distributed.
 
+#include <cstdint>
 #include <cmath>
 
 #include <stdexcept>
+#include <compare>
 #include <string_view>
 #include <vector>
 #include <map>
@@ -21,6 +23,7 @@
 #include "Geometry.h"
 #include "Platform.h"
 
+#include "CharacterType.h"
 #include "Indicator.h"
 #include "XPM.h"
 
@@ -28,12 +31,18 @@ using namespace Scintilla;
 using namespace Scintilla::Internal;
 
 void Indicator::Draw(Surface *surface, const PRectangle &rc, const PRectangle &rcLine, const PRectangle &rcCharacter, State state, int value) const {
+	constexpr XYPOSITION minimumWidth = 0.0001;
+	constexpr XYPOSITION minimumWidthPoint = 0.1;
 	StyleAndColour sacDraw = sacNormal;
 	if (FlagSet(Flags(), IndicFlag::ValueFore)) {
 		sacDraw.fore = ColourRGBA::FromRGB(value & static_cast<int>(IndicValue::Mask));
 	}
 	if (state == State::hover) {
 		sacDraw = sacHover;
+	}
+	if ((rc.Width() < minimumWidth) && !AnyOf(sacDraw.style, IndicatorStyle::Point, IndicatorStyle::PointCharacter, IndicatorStyle::PointTop)) {
+		// Using rc and too thin to see
+		return;
 	}
 
 	const int pixelDivisions = surface->PixelDivisions();
@@ -115,14 +124,15 @@ void Indicator::Draw(Surface *surface, const PRectangle &rc, const PRectangle &r
 		break;
 
 	case IndicatorStyle::TT: {
+			constexpr XYPOSITION minimumPitch = 4.0;
 			surface->SetClip(rcClip);
 			const XYPOSITION yLine = ymid;
-			XYPOSITION x = rcAligned.left + 5.0f;
-			const XYPOSITION pitch = 4 + strokeWidth;
+			XYPOSITION x = rcAligned.left + minimumPitch + 1.0f;
+			const XYPOSITION pitch = minimumPitch + strokeWidth;
 			while (x < rc.right + pitch) {
 				const PRectangle line(x-pitch, yLine, x, yLine + strokeWidth);
 				surface->FillRectangle(line, sacDraw.fore);
-				const PRectangle tail(x - 2 - strokeWidth, yLine + strokeWidth, x - 2, yLine + strokeWidth * 2);
+				const PRectangle tail(x - 2 - strokeWidth, yLine + strokeWidth, x - 2, yLine + (strokeWidth * 2));
 				surface->FillRectangle(tail, sacDraw.fore);
 				x++;
 				x += pitch;
@@ -185,16 +195,17 @@ void Indicator::Draw(Surface *surface, const PRectangle &rc, const PRectangle &r
 			const Surface::GradientOptions options = Surface::GradientOptions::topToBottom;
 			const ColourRGBA start(sacDraw.fore, fillAlpha);
 			const ColourRGBA end(sacDraw.fore, 0);
+			constexpr XYPOSITION half = 0.5;
 			std::vector<ColourStop> stops;
 			switch (sacDraw.style) {
 			case IndicatorStyle::Gradient:
-				stops.push_back(ColourStop(0.0, start));
-				stops.push_back(ColourStop(1.0, end));
+				stops.emplace_back(0.0, start);
+				stops.emplace_back(1.0, end);
 				break;
 			case IndicatorStyle::GradientCentre:
-				stops.push_back(ColourStop(0.0, end));
-				stops.push_back(ColourStop(0.5, start));
-				stops.push_back(ColourStop(1.0, end));
+				stops.emplace_back(0.0, end);
+				stops.emplace_back(half, start);
+				stops.emplace_back(1.0, end);
 				break;
 			default:
 				break;
@@ -264,7 +275,7 @@ void Indicator::Draw(Surface *surface, const PRectangle &rc, const PRectangle &r
 
 	case IndicatorStyle::Point:
 	case IndicatorStyle::PointCharacter:
-		if (rcCharacter.Width() >= 0.1) {
+		if (rcCharacter.Width() >= minimumWidthPoint) {
 			const XYPOSITION pixelHeight = std::floor(rc.Height());	// 1 pixel onto next line if multiphase
 			const XYPOSITION x = (sacDraw.style == IndicatorStyle::Point) ? (rcCharacter.left) : ((rcCharacter.right + rcCharacter.left) / 2);
 			// 0.5f is to hit midpoint of pixels:
@@ -280,7 +291,7 @@ void Indicator::Draw(Surface *surface, const PRectangle &rc, const PRectangle &r
 		break;
 
 	case IndicatorStyle::PointTop:
-		if (rcCharacter.Width() >= 0.1) {
+		if (rcCharacter.Width() >= minimumWidthPoint) {
 			const XYPOSITION pixelHeight = std::floor(rc.Height());	// 1 pixel onto previous line if multiphase
 			const XYPOSITION x = rcCharacter.left;
 			// 0.5f is to hit midpoint of pixels:
@@ -302,6 +313,16 @@ void Indicator::Draw(Surface *surface, const PRectangle &rc, const PRectangle &r
 	}
 }
 
-void Indicator::SetFlags(IndicFlag attributes_) noexcept {
-	attributes = attributes_;
+bool Indicator::SetStyle(Scintilla::IndicatorStyle style) noexcept {
+	const bool different = (sacNormal.style != style) || (sacHover.style != style);
+	sacNormal.style = style;
+	sacHover.style = style;
+	return different;
+}
+
+bool Indicator::SetFore(ColourRGBA fore) noexcept {
+	const bool different = (sacNormal.fore != fore) || (sacHover.fore != fore);
+	sacNormal.fore = fore;
+	sacHover.fore = fore;
+	return different;
 }

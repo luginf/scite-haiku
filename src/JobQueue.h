@@ -25,7 +25,8 @@ enum JobFlags {
 	jobRepSelMask = 48,
 	jobRepSelYes = 16,
 	jobRepSelAuto = 32,
-	jobGroupUndo = 64
+	jobGroupUndo = 64,
+	jobLowPriority = 128
 };
 
 struct JobMode {
@@ -34,7 +35,7 @@ struct JobMode {
 	bool isFilter;
 	int flags;
 	std::string input;
-	JobMode(PropSetFile &props, int item, const char *fileNameExt);
+	JobMode(const PropSetFile &props, int item, std::string_view fileNameExt);
 };
 
 class Job {
@@ -46,7 +47,7 @@ public:
 	int flags;
 
 	Job() noexcept;
-	Job(std::string_view command_, const FilePath &directory_, JobSubsystem jobType_, std::string_view input_, int flags_);
+	Job(std::string_view command_, FilePath directory_, JobSubsystem jobType_, std::string_view input_, int flags_);
 	void Clear() noexcept;
 };
 

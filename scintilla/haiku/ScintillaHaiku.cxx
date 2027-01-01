@@ -469,9 +469,9 @@ void ScintillaHaiku::Paste() {
 
 	UndoGroup ug(pdoc);
 	ClearSelection(multiPasteMode == MultiPaste::Each);
-	InsertPasteShape(text, textLen, isRectangular ? PasteShape::rectangular : PasteShape::stream);
+	InsertPasteShape(std::string_view(text, textLen), isRectangular ? PasteShape::rectangular : PasteShape::stream);
 	EnsureCaretVisible();
-	delete text;
+	delete[] text;
 }
 
 void ScintillaHaiku::ClaimSelection() {
@@ -732,7 +732,7 @@ bool ScintillaHaiku::Drop(BMessage* message, const BPoint& point, const BPoint& 
 	Point p(static_cast<int>(point.x), static_cast<int>(point.y));
 	SelectionPosition movePos = SPositionFromLocation(p, false, false, UserVirtualSpace());
 
-	DropAt(movePos, text, textLen, move, isRectangular);
+	DropAt(movePos, std::string_view(text, textLen), move, isRectangular);
 
 	return true;
 }

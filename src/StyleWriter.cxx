@@ -7,14 +7,20 @@
 
 #include <cstdint>
 
+#include <tuple>
 #include <string>
 #include <string_view>
+#include <vector>
+#include <set>
+#include <algorithm>
 #include <chrono>
 
 #include "ScintillaTypes.h"
 #include "ScintillaCall.h"
+#include "ScintillaStructures.h"
 
 #include "GUI.h"
+#include "StringHelpers.h"
 #include "StyleWriter.h"
 
 namespace SA = Scintilla;
@@ -28,8 +34,8 @@ TextReader::TextReader(SA::ScintillaCall &sc_) noexcept :
 	buf[0] = 0;
 }
 
-bool TextReader::InternalIsLeadByte(char ch) const {
-	return GUI::IsDBCSLeadByte(codePage, ch);
+bool TextReader::InternalIsLeadByte(char ch) const noexcept {
+	return IsDBCSLeadByte(codePage, ch);
 }
 
 void TextReader::Fill(SA::Position position) {
@@ -38,13 +44,9 @@ void TextReader::Fill(SA::Position position) {
 	startPos = position - slopSize;
 	if (startPos + bufferSize > lenDoc)
 		startPos = lenDoc - bufferSize;
-	if (startPos < 0)
-		startPos = 0;
-	endPos = startPos + bufferSize;
-	if (endPos > lenDoc)
-		endPos = lenDoc;
-	sc.SetTarget(SA::Span(startPos, endPos));
-	sc.TargetText(buf);
+	startPos = std::max<Scintilla::Position>(startPos, 0);
+	endPos = std::min(startPos + bufferSize, lenDoc);
+	CopyText(sc, buf, SA::Span(startPos, endPos));
 }
 
 bool TextReader::Match(SA::Position pos, const char *s) {
@@ -110,8 +112,9 @@ void StyleWriter::ColourTo(SA::Position pos, int chAttr) {
 			// Too big for buffer so send directly
 			sc.SetStyling(pos - startSeg + 1, chAttr);
 		} else {
+			const unsigned char attr = chAttr & 0xffU;
 			for (SA::Position i = startSeg; i <= pos; i++) {
-				styleBuf[validLen++] = static_cast<char>(chAttr);
+				styleBuf[validLen++] = attr;
 			}
 		}
 	}
@@ -128,5 +131,14 @@ void StyleWriter::Flush() {
 	if (validLen > 0) {
 		sc.SetStylingEx(validLen, styleBuf);
 		validLen = 0;
+	}
+}
+
+// Copy text from Scintilla to a buffer.
+// Should move to scintilla/call/ScintillaCall.cxx.
+void CopyText(Scintilla::ScintillaCall &sc_, char *buffer, Scintilla::Span range) {
+	if (range.end > range.start) {
+		Scintilla::TextRangeFull tr{ .chrg = {.cpMin=range.start, .cpMax=range.end}, .lpstrText = buffer };
+		sc_.GetTextRangeFull(&tr);
 	}
 }

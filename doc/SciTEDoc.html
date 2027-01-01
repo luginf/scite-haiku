@@ -9,6 +9,7 @@
     <title>
       SciTE
     </title>
+    <link rel="canonical" href="https://scintilla.org/SciTEDoc.html" />
 <style type="text/css">
         table {
             border: 1px solid #1F1F1F;
@@ -369,7 +370,9 @@ NameError: name 'mistake' is not defined
         command line last session will not restore even if "save.session"
         variable is set to "1". This makes "save.session" safe to use - you
         will never open a couple of files when you are trying to open just
-        one, specific file.
+        one, specific file. However, if you wish to have files opened with your
+        last session, you can do so by also setting "load.session.always"
+        and "check.if.already.open" to "1".
      </p>
      <p>
         By setting "session.bookmarks" and "session.folds" variables bookmarks
@@ -440,7 +443,7 @@ NameError: name 'mistake' is not defined
         <li>MMIXAL</li>
         <li>MSSQL</li>
         <li>Modula 3</li>
-        <li>Nimrod</li>
+        <li>Nim</li>
         <li>nnCron</li>
         <li>NSIS*</li>
         <li>Objective C</li>
@@ -707,6 +710,13 @@ NameError: name 'mistake' is not defined
        Ie. if you define 'é' as '&amp;eacute;', you can expand it inside a word.<br />
        When multiple abbreviation names match, the longest matching name will be expanded.
     </p>
+    <p>
+       There could be more than one '|' in the abbreviation. If the Insert Abbreviation
+       menu command is used then the selection is placed at the last '|' and the caret is
+       placed at the first '|'.<br />
+       A simple example is <code>if (|) {\n\t|\n}</code> - the selection will become
+       the body and the caret will be placed to the condition.
+    </p>
     <h3 id="Folding">
        Folding
     </h3>
@@ -770,6 +780,8 @@ NameError: name 'mistake' is not defined
       which overrides those in the user properties file which override those
       in the global properties files. Environment variables are also available as properties and these
       are overridden by an explicit setting in one of the properties files.
+      The evaluation of the local properties file is enabled by default but may be disabled by
+      setting the variable properties.local.enable to 0 in the user or global properties file.
     </p>
     <p>
       The directory properties file can be used as project options file where user commands and
@@ -849,6 +861,12 @@ NameError: name 'mistake' is not defined
       These prefixes are discussed in the <a href="#DefinedVariables">"Defined variables"</a> section.
       </p>
       <p>
+      The "escape" function quotes characters that have special roles in Unix shells with \, so a file called
+      <span class="example">bad`name.py</span> will be run successfully as
+      <span class="example">python3 bad\`name.py</span> if the run command is specified as
+      <span class="example">command.go.*.py=python3 $(escape FileNameExt)</span>.
+      </p>
+      <p>
       Colours are defined like HTML with '#' followed by 6 or 8 hexadecimal digits #RRGGBB or #RRGGBBAA
       defining the red, green, blue, and alpha values of the colour.
       Alpha is the degree of translucency with 00 completely transparent and FF completely opaque.
@@ -896,6 +914,9 @@ NameError: name 'mistake' is not defined
                <tr id='property-Appearance'><td>Appearance</td><td>whether the system is using a light (0) or dark (1) theme</td></tr>
                <tr id='property-Contrast'><td>Contrast</td><td>1 when the system is in high-contrast mode else 0</td></tr>
         </table>
+    <p>
+        The SciteDefaultHome and SciteUserHome variables are protected and can not be set in local or directory options.
+    </p>
     <p>
        Some features use file name patterns to see which variable to use. For example, the lexer
       variable can be specialised for a particular file, or a group of files based upon wildcard
@@ -1151,8 +1172,6 @@ NameError: name 'mistake' is not defined
           <div class="example">
 representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         </td>
-
-        </td>
       </tr>
       <tr id='property-view.whitespace'>
         <td>
@@ -1264,6 +1283,17 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
           displayed in the selection margin area.
         </td>
       </tr>
+      <tr id='property-margin.cursor'>
+        <td>
+          margin.cursor
+        </td>
+        <td>
+          This property sets the mouse pointer used over the margins.
+          The supported values are 7 for a reverse arrow which is the default and 2 for a standard arrow.
+          Other values may be provided by the Scintilla CursorType enumeration but are platform dependent.
+          On GTK, setting to 2 may eliminate warning messages in console that look similar to "Unable to load right_ptr".
+        </td>
+      </tr>
       <tr class="windowsonly" id='property-full.screen.hides.menu'>
         <td>
           full.screen.hides.menu
@@ -1280,6 +1310,14 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         </td>
         <td>
         Setting this to 1 minimizes SciTE to the system tray rather than to the task bar.
+        </td>
+      </tr>
+      <tr class="windowsonly" id='property-icon.busy'>
+        <td>
+          icon.busy
+        </td>
+        <td>
+        Setting this to 1 changes the SciTE taskbar icon while a command is executing.
         </td>
       </tr>
       <tr id='property-line.margin.visible'>
@@ -1382,6 +1420,15 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
           tool bar buttons to be less accurate. This may improve performance on slow machines.
         </td>
       </tr>
+      <tr id='property-undo.selection.history'>
+        <td>
+          undo.selection.history
+        </td>
+        <td>
+          Setting this to 0 stops collection of the selection at each action to be restored on undo and redo.
+          This decreases the amount of memory used.
+        </td>
+      </tr>
       <tr id='property-change.history'>
         <td>
           change.history<br />
@@ -1400,7 +1447,7 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         </td>
         <td>
           The change.history property controls whether changes to the document (insertions, deletions, saved chanes, ...) are
-          shown as margin markers or indicators within text.<br .>
+          shown as margin markers or indicators within text.<br />
           It is a set of bit flags (1=enable, 2=margin markers, 4=indicators in text) so the most likely settings are
           0=disabled; 3=enabled with margin marks, or 7=enabled with margin markers and in-text indicators.<br />
           There is a default set of visuals for this feature but they may be altered with the marker.* and indicator.* properties.<br />
@@ -1439,7 +1486,7 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         Property values may be used in this text using the $() syntax.
           Commonly used properties are: ReadOnly, EOLMode, BufferLength,
           NbOfLines (in buffer), SelLength (chars), SelHeight (lines).
-          Extra properties defined for the status bar are LineNumber, ColumnNumber, and
+          Extra properties defined for the status bar are LineNumber, ColumnNumber, ZoomFactor, and
           OverType which is either "OVR" or "INS" depending on the overtype status.
           You can also use file properties, which, unlike those above, are not updated
           on each keystroke: FileName or FileNameExt, FileDate and FileTime and
@@ -1493,7 +1540,7 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
           technology
         </td>
         <td>
-        On Windows Vista or newer, this can be set to 1, 2 or 3 to use the Direct2D and DirectWrite APIs
+        This can be set to 1, 2 or 3 to use the Direct2D and DirectWrite APIs
         for higher quality antialiased drawing or 0 to use the older GDI. The default is 1.
         The value 2 causes the frame to be retained after presentation which
         may prevent drawing failures on some cards and drivers.
@@ -1595,10 +1642,8 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         when the UTF-16 encoding is used.
         </td>
       </tr>
-      </tr>
       <tr id='property-file.size.large'>
         <td>
-          <a name='property-file.size.large'></a>
            file.size.large
         </td>
         <td>
@@ -1613,7 +1658,6 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
       </tr>
       <tr id='property-file.size.no.styles'>
         <td>
-          <a name='property-file.size.no.styles'></a>
            file.size.no.styles
         </td>
         <td>
@@ -2264,6 +2308,14 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         Set the number of items that are visible in autocompletion lists. The default is 9.
         </td>
       </tr>
+      <tr id='property-autocomplete.multi'>
+        <td>
+          autocomplete.multi
+        </td>
+        <td>
+        When set to 1 inserts the autocompletion choice in all selections.
+        </td>
+      </tr>
       <tr id='property-autocompleteword.automatic'>
         <td>
           autocompleteword.automatic
@@ -2315,7 +2367,7 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
       </tr>
       <tr id='property-calltip.*.parameters.start'>
         <td>
-          <a name='property-calltip.*.parameters.end'></a><a name='property-calltip.*.parameters.separators'></a>
+          <a id='property-calltip.*.parameters.end'></a><a id='property-calltip.*.parameters.separators'></a>
           calltip.<i>lexer</i>.parameters.start<br />
           calltip.<i>lexer</i>.parameters.end<br />
           calltip.<i>lexer</i>.parameters.separators<br />
@@ -2411,7 +2463,7 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         </tr>
         <tr id='property-fold.baan.syntax.based'>
         <td>fold.baan.syntax.based</td>
-        <td>Set this property to 0 to disable syntax based folding, which is folding based on '{' & '('.</td>
+        <td>Set this property to 0 to disable syntax based folding, which is folding based on '{' &amp; '('.</td>
         </tr>
         <tr id='property-fold.basic.comment.explicit'>
         <td>fold.basic.comment.explicit</td>
@@ -2437,9 +2489,17 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>fold.cil.comment.multiline</td>
         <td>Set this property to 0 to disable folding multi-line comments when fold.comment=1.</td>
         </tr>
+        <tr id='property-fold.coffeescript.comment'>
+        <td>fold.coffeescript.comment</td>
+        <td>Set to 1 to allow folding of comment blocks in CoffeeScript.</td>
+        </tr>
         <tr id='property-fold.comment'>
         <td>fold.comment</td>
         <td>This option enables folding multi-line comments and explicit fold points when using the C++ lexer. Explicit fold points allows adding extra folding by placing a //{ comment at the start and a //} at the end of a section that should fold.</td>
+        </tr>
+        <tr id='property-fold.comment.yaml'>
+        <td>fold.comment.yaml</td>
+        <td>Set to 1 to allow folding of comment blocks in YAML.</td>
         </tr>
         <tr id='property-fold.cpp.comment.explicit'>
         <td>fold.cpp.comment.explicit</td>
@@ -2512,6 +2572,10 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <tr id='property-fold.fsharp.preprocessor'>
         <td>fold.fsharp.preprocessor</td>
         <td>Setting this option to 1 enables folding of F# compiler directives.</td>
+        </tr>
+        <tr id='property-fold.fsharp.quotes'>
+        <td>fold.fsharp.quotes</td>
+        <td>Setting this option to 1 enables folding of multi-line strings in F# files.</td>
         </tr>
         <tr id='property-fold.gdscript.quotes'>
         <td>fold.gdscript.quotes</td>
@@ -2605,6 +2669,10 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>fold.sql.at.else</td>
         <td>This option enables SQL folding on a "ELSE" and "ELSIF" line of an IF statement.</td>
         </tr>
+        <tr id='property-fold.sql.only.begin'>
+        <td>fold.sql.only.begin</td>
+        <td>Set to 1 to only fold on 'begin' but not other keywords.</td>
+        </tr>
         <tr id='property-fold.verilog.flags'>
         <td>fold.verilog.flags</td>
         <td>This option enables folding module definitions. Typically source files contain only one module definition so this option is somewhat useless.</td>
@@ -2629,13 +2697,57 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>lexer.baan.styling.within.preprocessor</td>
         <td>For Baan code, determines whether all preprocessor code is styled in the preprocessor style (0, the default) or only from the initial # to the end of the command word(1).</td>
         </tr>
+        <tr id='property-lexer.bash.command.substitution'>
+        <td>lexer.bash.command.substitution</td>
+        <td>Set how to highlight $() command substitution. 0 (the default) highlighted as backticks. 1 highlighted inside. 2 highlighted inside with extra scope tracking.</td>
+        </tr>
+        <tr id='property-lexer.bash.nested.backticks'>
+        <td>lexer.bash.nested.backticks</td>
+        <td>Set this property to 0 to disable nested backquoted command substitution.</td>
+        </tr>
+        <tr id='property-lexer.bash.special.parameter'>
+        <td>lexer.bash.special.parameter</td>
+        <td>Set shell (default is Bash) special parameters.</td>
+        </tr>
+        <tr id='property-lexer.bash.styling.inside.backticks'>
+        <td>lexer.bash.styling.inside.backticks</td>
+        <td>Set this property to 1 to highlight shell expansions inside backticks.</td>
+        </tr>
+        <tr id='property-lexer.bash.styling.inside.heredoc'>
+        <td>lexer.bash.styling.inside.heredoc</td>
+        <td>Set this property to 1 to highlight shell expansions inside here document.</td>
+        </tr>
+        <tr id='property-lexer.bash.styling.inside.parameter'>
+        <td>lexer.bash.styling.inside.parameter</td>
+        <td>Set this property to 1 to highlight shell expansions inside ${} parameter expansion.</td>
+        </tr>
+        <tr id='property-lexer.bash.styling.inside.string'>
+        <td>lexer.bash.styling.inside.string</td>
+        <td>Set this property to 1 to highlight shell expansions inside string.</td>
+        </tr>
         <tr id='property-lexer.cpp.allow.dollars'>
         <td>lexer.cpp.allow.dollars</td>
         <td>Set to 0 to disallow the '$' character in identifiers with the cpp lexer.</td>
         </tr>
+        <tr id='property-lexer.cpp.allow.hashes'>
+        <td>lexer.cpp.allow.hashes</td>
+        <td>Set to 1 to allow the '#' character in identifiers.</td>
+        </tr>
         <tr id='property-lexer.cpp.backquoted.strings'>
         <td>lexer.cpp.backquoted.strings</td>
-        <td>Set to 1 to enable highlighting of back-quoted raw strings .</td>
+        <td>Set how to highlighting back-quoted strings. 0 (the default) no highlighting. 1 highlighted as Go raw string. 2 highlighted as JavaScript template literal.</td>
+        </tr>
+        <tr id='property-lexer.cpp.continuation.only.in.strings'>
+        <td>lexer.cpp.continuation.only.in.strings</td>
+        <td>Set to 1 to only handle line continuation inside string literals</td>
+        </tr>
+        <tr id='property-lexer.cpp.digit.separator'>
+        <td>lexer.cpp.digit.separator</td>
+        <td>Set which character may separate digits in numeric literals. "'" (the default) allows separation with single quotes. "_" allows separation with underscores. "" disallows separating by any character.</td>
+        </tr>
+        <tr id='property-lexer.cpp.enable.preprocessor'>
+        <td>lexer.cpp.enable.preprocessor</td>
+        <td>Set to 0 to disable recognition of preprocessor directives.</td>
         </tr>
         <tr id='property-lexer.cpp.escape.sequence'>
         <td>lexer.cpp.escape.sequence</td>
@@ -2687,7 +2799,11 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         </tr>
         <tr id='property-lexer.errorlist.value.separate'>
         <td>lexer.errorlist.value.separate</td>
-        <td>For lines in the output pane that are matches from Find in Files or GCC-style diagnostics, style the path and line number separately from the rest of the line with style 21 used for the rest of the line. This allows matched text to be more easily distinguished from its location.</td>
+        <td>For lines in the output pane that are matches from Find in Files or GCC-stylediagnostics, style the path and line number separately from the rest of theline with style 21 used for the rest of the line.This allows matched text to be more easily distinguished from its location.</td>
+        </tr>
+        <tr id='property-lexer.escseq.colour.text'>
+        <td>lexer.escseq.colour.text</td>
+        <td>Set to 1 to colour text following the escape sequences.</td>
         </tr>
         <tr id='property-lexer.flagship.styling.within.preprocessor'>
         <td>lexer.flagship.styling.within.preprocessor</td>
@@ -2719,7 +2835,7 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         </tr>
         <tr id='property-lexer.haskell.allow.questionmark'>
         <td>lexer.haskell.allow.questionmark</td>
-        <td>Set to 1 to allow the '?' character at the start of identifiers with the haskell lexer (GHC & Hugs -XImplicitParams extension)</td>
+        <td>Set to 1 to allow the '?' character at the start of identifiers with the haskell lexer (GHC &amp; Hugs -XImplicitParams extension)</td>
         </tr>
         <tr id='property-lexer.haskell.allow.quotes'>
         <td>lexer.haskell.allow.quotes</td>
@@ -2732,6 +2848,14 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <tr id='property-lexer.haskell.import.safe'>
         <td>lexer.haskell.import.safe</td>
         <td>Set to 0 to disallow "safe" keyword in imports (GHC -XSafe, -XTrustworthy, -XUnsafe extensions)</td>
+        </tr>
+        <tr id='property-lexer.html.allow.asp'>
+        <td>lexer.html.allow.asp</td>
+        <td>Set to 0 to disable ASP in HTML.</td>
+        </tr>
+        <tr id='property-lexer.html.allow.php'>
+        <td>lexer.html.allow.php</td>
+        <td>Set to 0 to disable PHP in HTML, 1 to accept &lt;?php and &lt;?=, 2 to also accept &lt;?.The default is 2.</td>
         </tr>
         <tr id='property-lexer.html.django'>
         <td>lexer.html.django</td>
@@ -2765,6 +2889,10 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>lexer.nim.raw.strings.highlight.ident</td>
         <td>Set to 1 to enable highlighting generalized raw string identifiers. Generalized raw string identifiers are anything other than r (or R).</td>
         </tr>
+        <tr id='property-lexer.pascal.smart.highlighting'>
+        <td>lexer.pascal.smart.highlighting</td>
+        <td>Set to 0 to not completely handle some complex features like 'property'.</td>
+        </tr>
         <tr id='property-lexer.props.allow.initial.spaces'>
         <td>lexer.props.allow.initial.spaces</td>
         <td>For properties files, set to 0 to style all lines that start with whitespace in the default style. This is not suitable for SciTE .properties files which use indentation for flow control but can be used for RFC2822 text where indentation is used for continuation lines.</td>
@@ -2793,9 +2921,17 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>lexer.python.strings.f</td>
         <td>Set to 0 to not recognise Python 3.6 f-string literals f"var={var}".</td>
         </tr>
+        <tr id='property-lexer.python.strings.f.pep.701'>
+        <td>lexer.python.strings.f.pep.701</td>
+        <td>Set to 0 to use pre-PEP 701 / Python 3.12 f-string lexing.</td>
+        </tr>
         <tr id='property-lexer.python.strings.over.newline'>
         <td>lexer.python.strings.over.newline</td>
         <td>Set to 1 to allow strings to span newline characters.</td>
+        </tr>
+        <tr id='property-lexer.python.strings.t'>
+        <td>lexer.python.strings.t</td>
+        <td>Set to 0 to not recognise Python 3.14 t-string literals t"var={var}".</td>
         </tr>
         <tr id='property-lexer.python.strings.u'>
         <td>lexer.python.strings.u</td>
@@ -2809,6 +2945,10 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>lexer.r.escape.sequence</td>
         <td>Set to 1 to enable highlighting of escape sequences in strings.</td>
         </tr>
+        <tr id='property-lexer.r.unicode.identifiers'>
+        <td>lexer.r.unicode.identifiers</td>
+        <td>Set to 0 to not recognise R Unicode identifiers.</td>
+        </tr>
         <tr id='property-lexer.rust.fold.at.else'>
         <td>lexer.rust.fold.at.else</td>
         <td>This option enables Rust folding on a "} else {" line of an if statement.</td>
@@ -2817,9 +2957,17 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>lexer.sql.allow.dotted.word</td>
         <td>Set to 1 to colourise recognized words with dots (recommended for Oracle PL/SQL objects).</td>
         </tr>
+        <tr id='property-lexer.sql.backticks.identifier'>
+        <td>lexer.sql.backticks.identifier</td>
+        <td>Recognise backtick quoting of identifiers.</td>
+        </tr>
         <tr id='property-lexer.sql.numbersign.comment'>
         <td>lexer.sql.numbersign.comment</td>
         <td>If "lexer.sql.numbersign.comment" property is set to 0 a line beginning with '#' will not be a comment.</td>
+        </tr>
+        <tr id='property-lexer.vb.strings.multiline'>
+        <td>lexer.vb.strings.multiline</td>
+        <td>Set to 1 to allow strings to continue over line ends.</td>
         </tr>
         <tr id='property-lexer.verilog.allupperkeywords'>
         <td>lexer.verilog.allupperkeywords</td>
@@ -2849,9 +2997,29 @@ representations=π=Pi,\u20AA=shekel(\u20AA),!0,#FF000090,\x0D\x0A=crlf</div>
         <td>lexer.visualprolog.verbatim.strings</td>
         <td>Set to 0 to disable highlighting verbatim strings using '@'.</td>
         </tr>
+        <tr id='property-lexer.xml.allow.asp'>
+        <td>lexer.xml.allow.asp</td>
+        <td>Set to 0 to disable ASP in XML.</td>
+        </tr>
+        <tr id='property-lexer.xml.allow.php'>
+        <td>lexer.xml.allow.php</td>
+        <td>Set to 0 to disable PHP in XML, 1 to accept &lt;?php and &lt;?=, 2 to also accept &lt;?.The default is 2.</td>
+        </tr>
         <tr id='property-lexer.xml.allow.scripts'>
         <td>lexer.xml.allow.scripts</td>
         <td>Set to 0 to disable scripts in XML.</td>
+        </tr>
+        <tr id='property-nsis.ignorecase'>
+        <td>nsis.ignorecase</td>
+        <td>Set to 1 to ignore case for NSIS.</td>
+        </tr>
+        <tr id='property-nsis.uservars'>
+        <td>nsis.uservars</td>
+        <td>Set to 1 to recognise user defined variables in NSIS.</td>
+        </tr>
+        <tr id='property-ps.level'>
+        <td>ps.level</td>
+        <td>Define level (0..3) of PostScript handled and thus set of keywords. Default is 3.</td>
         </tr>
         <tr id='property-sql.backslash.escapes'>
         <td>sql.backslash.escapes</td>
@@ -3053,8 +3221,8 @@ Prev File|IDM_PREVFILE|<br/>
           wrap.visual.startindent
         </td>
         <td>
-          Sets the indention of continued wrapped lines to better visually identify the wrapping.
-          Default is 0 (no indention). Note if wrap.visual.flags is 2 or 3 (begin marker displayed)
+          Sets the indentation of continued wrapped lines to better visually identify the wrapping.
+          Default is 0 (no indentation). Note if wrap.visual.flags is 2 or 3 (begin marker displayed)
           the line is indented at least 1, even if wrap.visual.startindent is still 0.
         </td>
       </tr>
@@ -3205,16 +3373,19 @@ Prev File|IDM_PREVFILE|<br/>
       </tr>
       <tr id='property-save.session'>
         <td>
-          <a name='property-save.recent'></a><a name='property-save.position'></a><a name='property-save.find'></a>
+          <a name='property-save.recent'></a><a name='property-load.session.always'></a><a name='property-save.position'></a><a name='property-save.find'></a>
           save.session<br />
+          load.session.always<br />
           save.recent<br />
           save.position<br />
           save.find
         </td>
         <td>
-        If you set save.session, the list of currently opened buffers will be saved on exit
+        If you set save.session to 1, the list of currently opened buffers will be saved on exit
         in a session file. When you start SciTE next time (without specifying a file name
-        on the command line) the last session will be restored automatically.<br />
+        on the command line) the last session will be restored automatically. If you also
+        set load.session.always and check.if.already.open to 1, SciTE will restore your last session
+        and open the specified file alongside it.<br />
         <b>For GTK</b>, the file is called ".SciTE.session" and is located in the
         directory given by the SciTE_USERHOME environment variable and if that is
         not set, the value of the SciTE_HOME environment variable and if that is not
@@ -3243,6 +3414,16 @@ Prev File|IDM_PREVFILE|<br/>
         If you set session.folds then the folding state will be saved in session
         files. When loading a session file bookmarks and/or folds are restored.
         Folding states are not restored if fold.on.open is set.
+        </td>
+      </tr>
+      <tr id='property-session.readonly'>
+        <td>
+          <a name='property-session.readonly'></a>
+          session.readonly
+        </td>
+        <td>
+          Setting session.readonly causes the read-only state of each buffer to be saved in session files
+          and restored when a session file is loaded.
         </td>
       </tr>
       <tr class="windowsonly" id='property-open.dialog.in.file.directory'>
@@ -3686,7 +3867,7 @@ imports.include=fortran lisp
           escript flagship forth fortran freebasic fsharp gap
           haskell hex html inno json kix latex lisp lot lout
           lua markdown matlab maxima metapost mmixal modula3
-          nim nimrod nncrontab nsis opal oscript others pascal
+          nim nncrontab nsis opal oscript others pascal
           perl pov powerpro powershell ps purebasic python r
           raku rebol registry ruby rust sas scriptol smalltalk
           sorcins specman spice sql tacl tal tcl tex txt2tags
@@ -3695,11 +3876,17 @@ imports.include=fortran lisp
       </tr>
       <tr id='property-command.discover.properties'>
         <td>
-        command.discover.properties
+        <a name='property-discover.properties'></a>
+        command.discover.properties<br />
+        discover.properties
         </td>
         <td>
         This property can be used to run a program to determine file encoding and other properties
         when a file is loaded.<br />
+        Property discovery is disabled by default and must first be enabled by setting
+        discover.properties to 1 in user properties.
+        The extra step is a security safeguard since command.discover.properties may perform any
+        command silently and automatically and be set in local properties for a shared directory or in a downloaded project.<br />
         The program should print a list of property=value lines for each property it wants to set.
         This is the same format as properties files.<br />
         <div class="example">
@@ -3707,11 +3894,10 @@ imports.include=fortran lisp
          </div>
         A simple Python script that recognises a particular tag that indicates the file is in the Korean code page 949:<br />
         <div class="example">
-<span><span class="S5">import</span><span class="S0"> </span>sys<br />
-<span class="S5">if</span><span class="S0"> </span><span class="S3">"Language:Korean"</span><span class="S0"> </span><span class="S5">in</span><span class="S0"> </span>open<span class="S10">(</span>sys<span class="S10">.</span>argv<span class="S10">[</span><span class="S2">1</span><span class="S10">]).</span>read<span class="S10">():</span><br />
+<span class="S5">import</span><span class="S0">&nbsp;</span>sys<br />
+<span class="S5">if</span><span class="S0">&nbsp;</span><span class="S3">"Language:Korean"</span><span class="S0">&nbsp;</span><span class="S5">in</span><span class="S0">&nbsp;</span>open<span class="S10">(</span>sys<span class="S10">.</span>argv<span class="S10">[</span><span class="S2">1</span><span class="S10">]).</span>read<span class="S10">():</span><br />
 <span class="S0">&nbsp; &nbsp; &nbsp; &nbsp; </span><span class="S5">print</span><span class="S10">(</span><span class="S4">'code.page=949'</span><span class="S10">)</span><br />
 <span class="S0">&nbsp; &nbsp; &nbsp; &nbsp; </span><span class="S5">print</span><span class="S10">(</span><span class="S4">'character.set=129'</span><span class="S10">)</span><br />
-<span class="S0"></span></span>
          </div>
         </td>
       </tr>
@@ -3769,7 +3955,9 @@ imports.include=fortran lisp
       </tr>
       <tr id='property-lexer'>
         <td>
-          lexer.<i>filepattern</i>
+          <a name='property-allow.script.lexer'>
+          lexer.<i>filepattern</i><br />
+          allow.script.lexer
         </td>
         <td>
           A lexer splits a file up into syntactic pieces. SciTE can then display these pieces in
@@ -3779,7 +3967,8 @@ imports.include=fortran lisp
           settings associate a file name with a lexer.<br />
           The lexers included in SciTE are written in C++ and compiled into the SciTE executable.
           Lexers can also be written as a <a href="ScriptLexer.html">Lua script</a>
-          or as a Lua LPeg lexer using <a href="http://code.google.com/p/scintillua/">scintillua</a>.
+          or as a Lua LPeg lexer using <a href="https://orbitalquark.github.io/scintillua">scintillua</a>.<br />
+          Lua script lexers require setting allow.script.lexer=1.
         </td>
       </tr>
       <tr id='property-shbang'>
@@ -3888,7 +4077,7 @@ imports.include=fortran lisp
           each lexer.<br />
            The value of each setting is a set of ',' separated attributes, some of which have a
           subvalue after a ':'. The attributes are: <div class="example">font, size, fore, back, italics, notitalics, bold,
-          notbold, weight, eolfilled, noteolfilled, underlined, notunderlined, case,
+          notbold, weight, stretch. eolfilled, noteolfilled, underlined, notunderlined, case,
           visible, notvisible, invisiblerepresentation, changeable, and notchangeable</div>
          <table cellpadding="1" cellspacing="0" border="1" summary="Style fields">
           <tr><th>attribute</th><th>subvalue</th></tr>
@@ -3900,7 +4089,8 @@ imports.include=fortran lisp
           <tr><td>notitalics</td><td></td></tr>
           <tr><td>bold</td><td></td></tr>
           <tr><td>notbold</td><td></td></tr>
-          <tr><td>weight</td><td>numeric 1.. 999: 100=light, 400=normal, 700=bold</td></tr>
+          <tr><td>weight</td><td>numeric 1 .. 999: 100=light, 400=normal, 700=bold</td></tr>
+          <tr><td>stretch</td><td>numeric 1 .. 9: 1=ultra-condensed, 5=normal, 9=ultra-expanded</td></tr>
           <tr><td>eolfilled</td><td></td></tr>
           <tr><td>noteolfilled</td><td></td></tr>
           <tr><td>underlined</td><td></td></tr>
@@ -4167,13 +4357,19 @@ quiet - accepts keyword arguments yes and no<br />
 replaceselection - accepts yes, no, and auto<br />
 savebefore - accepts yes, no, and prompt<br />
 subsystem - console, windows, shellexec, lua, director, winhelp, htmlhelp, immediate<br />
-groupundo - yes or no
+groupundo - yes or no<br />
+<span class="windowsonly">lowpriority - accepts keyword arguments yes and no</span>
 </div>
-        Currently, all of these except groupundo are based on individual properties with
-        similar names, and so are not described separately here.  The groupundo setting
+        Currently, all of these except groupundo and lowpriority are based on individual properties with
+        similar names, and so are not described separately here.<br />
+        The groupundo setting
         works with subsystem 3 (lua / director), and indicates that SciTE should treat any
         changes made by the command as a single undo action.  A command that uses the
         groupundo setting should not change which buffer is active in the editor.<br />
+
+        The lowpriority setting works on Windows with console or windows subsystem only and sets
+        the priority class of the process to below normal.
+        This can improve interactive use of the computer while the command is executing.<br />
 
         The command.shortcut property allows you to specify a keyboard shortcut for the
         command.  By default, commands 0 to 9 have keyboard shortcuts Ctrl+0 to Ctrl+9
@@ -4220,6 +4416,28 @@ groupundo - yes or no
         <td>
         Defines a command to be executed for help on the SciTE program itself which normally
         means displaying this file in a browser.
+        </td>
+      </tr>
+      <tr id='property-unsafe.path.characters'>
+        <td>
+        unsafe.path.characters
+        </td>
+        <td>
+          Commands are executed by a shell like bash or cmd that interprets various characters in special ways.
+          Spaces separate parameters so a file name like "My Code.c" may be interpreted as two files when passed to a build command.
+          To prevent most problems, use quotes around file name variables when specifying commands.
+         <div class="example">
+         Prefer<br />
+         &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;command.compile.*.c=gcc -c "$(FileNameExt)"<br />
+         over<br />
+         &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;command.compile.*.c=gcc -c $(FileNameExt)
+         </div>
+          Characters that may be interpreted as running another command like <span class="example">`</span> in bash may cause further problems.
+          Commands will not run when unsafe characters are present in the path of the current file.
+          The set of unsafe characters is defined by the unsafe.path.characters property which
+          defaults to <span class="example">`$\"</span> on Unix and is empty on Windows.
+          It may be redefined to match the project conventions or set empty to allow unusual file names.<br />
+          This property may only be set in user or global properties.
         </td>
       </tr>
       <tr id='property-time.commands'>
@@ -4803,10 +5021,11 @@ groupundo - yes or no
       </tr>
       <tr id='property-ext.lua.startup.script'>
         <td>
-          <a name='property-ext.lua.auto.reload'></a><a name='property-ext.lua.reset'></a><a name='property-extension'></a>
+          <a name='property-ext.lua.auto.reload'></a><a name='property-ext.lua.reset'></a><a name='property-extension'></a><a name='property-allow.local.script'></a>
           ext.lua.startup.script<br />
           ext.lua.auto.reload<br />
           ext.lua.reset<br />
+          allow.local.script<br />
           extension.<i>filepattern</i>
         </td>
         <td>
@@ -4842,6 +5061,11 @@ groupundo - yes or no
           sense for both auto.reload and reset to be enabled, but usually
           ext.lua.auto.reload alone will suffice.
           <br />
+          To prevent executing arbitrary code, the ext.lua.startup.script may only be specified in
+          user or global properties by default.
+          To allow specifying the script from local or directory properties, allow.local.script
+          must be set to 1 in user or global properties.
+          <br />
           Aside from ext.lua.startup.script, the extension.<i>filepattern</i> property
           provides a way to load additional functions and event handlers that may be
           specific to a given file type.  If the extension property value ends in .lua
@@ -4855,6 +5079,9 @@ groupundo - yes or no
           property, SciTE looks for the file in the standard property file locations,
           starting with the local directory.  This can be very useful in combination
           with a local SciTE.properties file.
+          Similar to ext.lua.startup.script, extension may only be set in user or global properties unless
+          allow.local.script=1. The local directory is only searched when allow.local.script=1.
+          <br />
         </td>
       </tr>
       <tr class="windowsonly" id='property-create.hidden.console'>
@@ -4886,6 +5113,16 @@ groupundo - yes or no
           Enables or disables the evaluation of the directory properties file.
           The default is 0 which disables the evaluation. Any other value enables
                    this properties file.
+        </td>
+      </tr>
+      <tr id='property-properties.local.enable'>
+        <td>
+          properties.local.enable
+        </td>
+        <td>
+          Enables or disables the evaluation of the local properties file.
+          The default is 1 which enables the evaluation. The value 0 disables this properties file.
+          This property may be set to 0 for safety when working in untrusted directories.
         </td>
       </tr>
           <tr id='property-editor.config.enable'>
@@ -5139,7 +5376,7 @@ groupundo - yes or no
     </h3>
     <p>
        The .api files can be generated by hand or by using a program.
-       There are also <a href="http://code.google.com/p/scite-files/wiki/Customization">downloadable ready-to-use
+       There are also <a href="https://github.com/moltenform/scite-files">downloadable ready-to-use
        .api files.</a>
     </p>
     <p>
@@ -5179,7 +5416,7 @@ groupundo - yes or no
        SciTE in other languages
     </h3>
     <p>
-       SciTE can be and has been <a href="http://code.google.com/p/scite-files/wiki/Translations">translated into other languages</a>.
+       SciTE can be and has been <a href="https://github.com/moltenform/scite-files/blob/main/files/translations.md">translated into other languages</a>.
     </p>
     <h3 id="Building">
        Building SciTE

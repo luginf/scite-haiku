@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Haiku ] || { echo "package.sh: run it on Haiku" >&2; exit 1; }
 [ -x bin/SciTE ] || { echo "package.sh: first: make -C haiku" >&2; exit 1; }
 
-version=5.3.4
+version=5.7.0
 revision=${REVISION:-1}
 out=out/scite-$version-$revision-x86_64.hpkg
 mkdir -p out
@@ -18,6 +18,7 @@ mkdir -p $root/apps/SciTE $root/bin $root/data/deskbar/menu/Applications \
 # SciTE reads its property files and documentation next to the program.
 cp -a bin/. $root/apps/SciTE/
 ln -s ../apps/SciTE/SciTE $root/bin/SciTE
+ln -s ../apps/SciTE/SciTE $root/bin/scite
 ln -s ../../../../apps/SciTE/SciTE $root/data/deskbar/menu/Applications/SciTE
 cp haiku/licenses/Scintilla $root/data/licenses/
 cp README.md $doc/
@@ -37,7 +38,7 @@ This version uses the native Haiku interface kit."
 packager	"Luginfo10"
 vendor		"Luginfo10"
 copyrights {
-	"1998-2023 Neil Hodgson"
+	"1998-2026 Neil Hodgson"
 	"2011 Andrea Anzani"
 	"2014-2021 Kacper Kasper"
 	"1994-2020 Lua.org, PUC-Rio"
@@ -53,11 +54,11 @@ urls {
 provides {
 	scite = $version-$revision
 	cmd:SciTE = $version-$revision
+	cmd:scite = $version-$revision
 	app:SciTE = $version-$revision
 }
 requires {
 	haiku
-	lib:liblexilla
 	lib:libgcc_s
 	lib:libstdc++
 }

@@ -6,10 +6,13 @@
 // The License.txt file describes the conditions under which this software may be distributed.
 
 #include <cstddef>
+#include <cstdint>
 #include <cassert>
 #include <cstring>
 
 #include <stdexcept>
+#include <utility>
+#include <compare>
 #include <string_view>
 #include <vector>
 #include <forward_list>
@@ -30,9 +33,6 @@
 #include "PerLine.h"
 
 using namespace Scintilla::Internal;
-
-MarkerHandleSet::MarkerHandleSet() {
-}
 
 bool MarkerHandleSet::Empty() const noexcept {
 	return mhList.empty();
@@ -65,7 +65,7 @@ MarkerHandleNumber const *MarkerHandleSet::GetMarkerHandleNumber(int which) cons
 }
 
 bool MarkerHandleSet::InsertHandle(int handle, int markerNum) {
-	mhList.push_front(MarkerHandleNumber(handle, markerNum));
+	mhList.emplace_front(handle, markerNum);
 	return true;
 }
 
@@ -528,7 +528,7 @@ bool LineTabstops::AddTabstop(Sci::Line line, int x) {
 	TabstopList *tl = tabstops[line].get();
 	if (tl) {
 		// tabstop positions are kept in order - insert in the right place
-		std::vector<int>::iterator it = std::lower_bound(tl->begin(), tl->end(), x);
+		std::vector<int>::iterator it = std::ranges::lower_bound(*tl, x);
 		// don't insert duplicates
 		if (it == tl->end() || *it != x) {
 			tl->insert(it, x);
@@ -540,7 +540,7 @@ bool LineTabstops::AddTabstop(Sci::Line line, int x) {
 
 int LineTabstops::GetNextTabstop(Sci::Line line, int x) const noexcept {
 	if (line < tabstops.Length()) {
-		TabstopList *tl = tabstops[line].get();
+		const TabstopList *tl = tabstops[line].get();
 		if (tl) {
 			for (const int i : *tl) {
 				if (i > x) {

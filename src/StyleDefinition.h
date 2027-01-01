@@ -16,6 +16,7 @@ public:
 	std::string fore;
 	std::string back;
 	Scintilla::FontWeight weight;
+	Scintilla::FontStretch stretch;
 	bool italics;
 	bool eolfilled;
 	bool underlined;
@@ -25,28 +26,32 @@ public:
 	std::string invisibleRep;
 	enum flags { sdNone = 0, sdFont = 0x1, sdSize = 0x2, sdFore = 0x4, sdBack = 0x8,
 		     sdWeight = 0x10, sdItalics = 0x20, sdEOLFilled = 0x40, sdUnderlined = 0x80,
-		     sdCaseForce = 0x100, sdVisible = 0x200, sdChangeable = 0x400, sdInvisibleRep=0x800
+		     sdCaseForce = 0x100, sdVisible = 0x200, sdChangeable = 0x400, sdInvisibleRep=0x800,
+		     sdStretch = 0x10000,
 		   } specified;
 	explicit StyleDefinition(std::string_view definition);
 	bool ParseStyleDefinition(std::string_view definition);
-	Scintilla::Colour Fore() const;
-	Scintilla::Colour Back() const;
-	int FractionalSize() const noexcept;
-	bool IsBold() const noexcept;
+	[[nodiscard]] Scintilla::Colour Fore() const noexcept;
+	[[nodiscard]] Scintilla::Colour Back() const noexcept;
+	[[nodiscard]] int FractionalSize() const noexcept;
+	[[nodiscard]] bool IsBold() const noexcept;
 };
 
-inline constexpr Scintilla::Colour ColourRGB(unsigned int red, unsigned int green, unsigned int blue) noexcept {
-	return red | (green << 8) | (blue << 16);
+static constexpr int shiftGreen = 8;
+static constexpr int shiftBlue = 16;
+static constexpr int shiftAlpha = 24;
+static constexpr unsigned int alphaOpaque = 0xff;
+
+constexpr Scintilla::Colour ColourRGB(unsigned int red, unsigned int green, unsigned int blue) noexcept {
+	return red | (green << shiftGreen) | (blue << shiftBlue);
 }
 
-inline constexpr Scintilla::ColourAlpha ColourRGBA(unsigned int red, unsigned int green, unsigned int blue, unsigned int alpha=0xff) noexcept {
-	return red | (green << 8) | (blue << 16) | (alpha << 24);
+constexpr Scintilla::ColourAlpha ColourRGBA(unsigned int red, unsigned int green, unsigned int blue, unsigned int alpha=alphaOpaque) noexcept {
+	return red | (green << shiftGreen) | (blue << shiftBlue) | (alpha << shiftAlpha);
 }
 
-int IntFromHexByte(std::string_view hexByte) noexcept;
-
-Scintilla::Colour ColourFromString(std::string_view s);
-Scintilla::ColourAlpha ColourAlphaFromString(std::string_view s);
+Scintilla::Colour ColourFromString(std::string_view s) noexcept;
+Scintilla::ColourAlpha ColourAlphaFromString(std::string_view s) noexcept;
 
 struct IndicatorDefinition {
 	Scintilla::IndicatorStyle style;

@@ -9,15 +9,15 @@
 #define FILEPATH_H
 
 extern const GUI::gui_char pathSepString[];
-extern const GUI::gui_char pathSepChar;
 extern const GUI::gui_char listSepString[];
 extern const GUI::gui_char configFileVisibilityString[];
-extern const GUI::gui_char fileRead[];
-extern const GUI::gui_char fileWrite[];
+
+constexpr const GUI::gui_char *fileRead = GUI_TEXT("rb");
+constexpr const GUI::gui_char *fileWrite = GUI_TEXT("wb");
 
 class FilePath;
 
-typedef std::vector<FilePath> FilePathSet;
+using FilePathSet = std::vector<FilePath>;
 
 struct FileCloser {
 	// Called by unique_ptr to close the file
@@ -35,8 +35,8 @@ class FilePath {
 public:
 	FilePath() noexcept;
 	FilePath(const GUI::gui_char *fileName_);
-	FilePath(const GUI::gui_string_view fileName_);
-	FilePath(const GUI::gui_string &fileName_);
+	FilePath(GUI::gui_string_view fileName_);
+	FilePath(GUI::gui_string fileName_) noexcept;
 	FilePath(FilePath const &directory, FilePath const &name);
 	FilePath(FilePath const &) = default;
 	FilePath(FilePath &&) noexcept = default;
@@ -49,38 +49,41 @@ public:
 	void Set(FilePath const &directory, FilePath const &name);
 	void SetDirectory(FilePath const &directory);
 	virtual void Init() noexcept;
-	[[nodiscard]]bool SameNameAs(const FilePath &other) const noexcept;
-	bool operator==(const FilePath &other) const noexcept;
-	bool operator<(const FilePath &other) const noexcept;
-	bool IsSet() const noexcept;
-	bool IsUntitled() const noexcept;
-	bool IsAbsolute() const noexcept;
-	bool IsRoot() const noexcept;
-	static int RootLength() noexcept;
-	const GUI::gui_char *AsInternal() const noexcept;
-	std::string AsUTF8() const;
-	FilePath Name() const;
-	FilePath BaseName() const;
-	FilePath Extension() const;
-	FilePath Directory() const;
+	[[nodiscard]] bool SameNameAs(const FilePath &other) const noexcept;
+	bool operator==(const FilePath &other) const noexcept = default;
+	std::weak_ordering operator<=>(const FilePath &other) const noexcept;
+	[[nodiscard]] bool IsSet() const noexcept;
+	[[nodiscard]] bool IsUntitled() const noexcept;
+	[[nodiscard]] bool IsAbsolute() const noexcept;
+	[[nodiscard]] bool IsRoot() const noexcept;
+	[[nodiscard]] static size_t RootLength() noexcept;
+	[[nodiscard]] const GUI::gui_char *AsInternal() const noexcept;
+	[[nodiscard]] const GUI::gui_string &AsText() const noexcept;
+	[[nodiscard]] std::string AsUTF8() const;
+	[[nodiscard]] FilePath Name() const;
+	[[nodiscard]] FilePath BaseName() const;
+	[[nodiscard]] FilePath Extension() const;
+	[[nodiscard]] FilePath Directory() const;
 	void FixName();
-	FilePath AbsolutePath() const;
-	FilePath NormalizePath() const;
-	GUI::gui_string RelativePathTo(FilePath filePath) const;
-	static FilePath GetWorkingDirectory();
+	[[nodiscard]] FilePath AbsolutePath() const;
+	[[nodiscard]] FilePath NormalizePath() const;
+	[[nodiscard]] GUI::gui_string RelativePathTo(const FilePath &filePath) const;
+	[[nodiscard]] static FilePath GetWorkingDirectory();
 	bool SetWorkingDirectory() const noexcept;
-	static FilePath UserHomeDirectory();
+	[[nodiscard]] static FilePath UserHomeDirectory();
 	void List(FilePathSet &directories, FilePathSet &files) const;
-	FILE *Open(const GUI::gui_char *mode) const noexcept;
-	std::string Read() const;
+	[[nodiscard]] FILE *Open(const GUI::gui_char *mode) const noexcept;
+	[[nodiscard]] std::string Read() const;
 	void Remove() const noexcept;
-	time_t ModifiedTime() const noexcept;
-	long long GetFileLength() const noexcept;
-	bool Exists() const noexcept;
-	bool IsDirectory() const noexcept;
-	bool Matches(GUI::gui_string_view pattern) const;
-	static bool CaseSensitive() noexcept;
+	[[nodiscard]] time_t ModifiedTime() const noexcept;
+	[[nodiscard]] long long GetFileLength() const noexcept;
+	[[nodiscard]] bool Exists() const noexcept;
+	[[nodiscard]] bool IsDirectory() const noexcept;
+	[[nodiscard]] bool Matches(GUI::gui_string_view pattern) const;
+	[[nodiscard]] static bool CaseSensitive() noexcept;
 };
+
+std::optional<FilePath> FindPath(GUI::gui_string_view path, const FilePath &dir);
 
 std::string CommandExecute(const GUI::gui_char *command, const GUI::gui_char *directoryForRun);
 

@@ -15,6 +15,9 @@
 #include <ctime>
 #include <cmath>
 
+#include <system_error>
+#include <utility>
+#include <compare>
 #include <tuple>
 #include <string>
 #include <string_view>
@@ -23,6 +26,7 @@
 #include <set>
 #include <optional>
 #include <algorithm>
+#include <ranges>
 #include <memory>
 #include <chrono>
 #include <atomic>
@@ -32,12 +36,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
-#include "ILoader.h"
-
 #include "ScintillaTypes.h"
 #include "ScintillaMessages.h"
 #include "ScintillaCall.h"
-
+#include "ILoader.h"
 #include "Scintilla.h"
 #include "SciLexer.h"
 
@@ -55,11 +57,20 @@
 
 #include "Cookie.h"
 #include "Worker.h"
+#include "Utf8_16.h"
 #include "FileWorker.h"
 #include "MatchMarker.h"
 #include "EditorConfig.h"
 #include "Searcher.h"
 #include "SciTEBase.h"
+
+namespace {
+
+constexpr int minimumSplit = 20;
+constexpr int baseSplitHorizontal = 300;
+constexpr int baseSplitVertical = 100;
+
+}
 
 Searcher::Searcher() {
 	wholeWord = false;
@@ -117,8 +128,86 @@ bool &Searcher::FlagFromCmd(int cmd) noexcept {
 	case IDCONTEXTVISIBLE:
 	case IDM_CONTEXTVISIBLE:
 		return contextVisible;
+	default:
+		return notFound;
 	}
-	return notFound;
+}
+
+StyleAndWords::StyleAndWords() = default;
+
+// Set of words separated by spaces. First is style number, rest are symbols.
+// <styleNumber> [symbol]*
+StyleAndWords::StyleAndWords(const std::string &definition) {
+	styleNumber = IntegerFromString(definition, 0);
+
+	std::string_view symbols(definition);
+
+	// Remove initial style number
+	const size_t endNumber = symbols.find_first_of(' ');
+	if (endNumber == std::string::npos) {
+		return;
+	}
+	symbols.remove_prefix(endNumber + 1);
+
+	words = SetFromString(symbols, ' ');
+}
+
+bool StyleAndWords::IsEmpty() const noexcept {
+	return words.empty();
+}
+
+bool StyleAndWords::IsSingleChar() const noexcept {
+	if (words.size() != 1) {
+		return false;
+	}
+	const std::string &first = *words.begin();
+	return first.length() == 1;
+}
+
+bool StyleAndWords::IsCharacter(char ch) const noexcept {
+	if (words.size() != 1) {
+		return false;
+	}
+	const std::string &first = *words.begin();
+	return (first.length() == 1) && (ch == first[0]);
+}
+
+int StyleAndWords::Style() const noexcept {
+	return styleNumber;
+}
+
+bool StyleAndWords::Includes(const std::string &value) const {
+	if (words.empty()) {
+		return false;
+	}
+	const std::string &first = *words.begin();
+	if (first.empty()) {
+		return false;
+	}
+	if (IsAlphabetic(first[0])) {
+		return words.contains(value);
+	}
+	// Set of individual characters. Only one character allowed for now
+	const char ch = first[0];
+	return value.find(ch) != std::string::npos;
+}
+
+UndoBlock::UndoBlock(Scintilla::ScintillaCall &sci_, bool groupNeeded) : sci(sci_) {
+	if (groupNeeded) {
+		sci.BeginUndoAction();
+		// If exception thrown doesn't set began so end is not called
+		began = true;
+	}
+}
+
+UndoBlock::~UndoBlock() noexcept {
+	if (began) {
+		try {
+			sci.EndUndoAction();
+		} catch (...) {
+			// Must not throw from destructor so ignore exceptions
+		}
+	}
 }
 
 SciTEBase::SciTEBase(Extension *ext) : apis(true), pwFocussed(&wEditor), extender(ext) {
@@ -128,7 +217,6 @@ SciTEBase::SciTEBase(Extension *ext) : apis(true), pwFocussed(&wEditor), extende
 	language = "java";
 	lexLanguage = SCLEX_CPP;
 	functionDefinition = "";
-	docReleaser.pSci = &wEditor;
 	diagnosticStyleStart = 0;
 	stripTrailingSpaces = false;
 	ensureFinalLineEnd = false;
@@ -234,7 +322,7 @@ SciTEBase::~SciTEBase() {
 	popup.Destroy();
 }
 
-void SciTEBase::Finalise() {
+void SciTEBase::Finalise() noexcept {
 	TimerEnd(timerAutoSave);
 }
 
@@ -263,7 +351,38 @@ void SciTEBase::WorkerCommand(int cmd, Worker *pWorker) {
 	case WORK_FILEPROGRESS:
 		UpdateProgress(pWorker);
 		break;
+	default:
+		break;
 	}
+}
+
+void SciTEBase::OutputAppendString(std::string_view s) {
+	wOutput.AppendText(s.length(), s.data());
+	if (scrollOutput) {
+		const SA::Line line = wOutput.LineCount();
+		const SA::Position lineStart = wOutput.LineStart(line);
+		wOutput.GotoPos(lineStart);
+	}
+}
+
+void SciTEBase::SetOutputVisibility(bool show) {
+	if (show) {
+		if (heightOutput <= 0) {
+			if (previousHeightOutput < minimumSplit) {
+				heightOutput = NormaliseSplit(splitVertical ? baseSplitHorizontal : baseSplitVertical);
+				previousHeightOutput = heightOutput;
+			} else {
+				heightOutput = NormaliseSplit(previousHeightOutput);
+			}
+		}
+	} else {
+		if (heightOutput > 0) {
+			heightOutput = NormaliseSplit(0);
+			WindowSetFocus(wEditor);
+		}
+	}
+	SizeSubWindows();
+	Redraw();
 }
 
 SystemAppearance SciTEBase::CurrentAppearance() const noexcept {
@@ -285,26 +404,24 @@ void SciTEBase::SetPaneFocus(bool editPane) noexcept {
 	pwFocussed = editPane ? &wEditor : &wOutput;
 }
 
-GUI::ScintillaWindow &SciTEBase::PaneFocused() {
+GUI::ScintillaWindow &SciTEBase::PaneFocused() noexcept {
 	return wOutput.HasFocus() ? wOutput : wEditor;
 }
 
-GUI::ScintillaWindow &SciTEBase::PaneSource(int destination) {
+GUI::ScintillaWindow &SciTEBase::PaneSource(int destination) noexcept {
 	if (destination == IDM_SRCWIN)
 		return wEditor;
-	else if (destination == IDM_RUNWIN)
+	if (destination == IDM_RUNWIN)
 		return wOutput;
-	else
-		return PaneFocused();
+	return PaneFocused();
 }
 
 intptr_t SciTEBase::CallFocusedElseDefault(int defaultValue, SA::Message msg, uintptr_t wParam, intptr_t lParam) {
 	if (wOutput.HasFocus())
 		return wOutput.Call(msg, wParam, lParam);
-	else if (wEditor.HasFocus())
+	if (wEditor.HasFocus())
 		return wEditor.Call(msg, wParam, lParam);
-	else
-		return defaultValue;
+	return defaultValue;
 }
 
 void SciTEBase::CallChildren(SA::Message msg, uintptr_t wParam, intptr_t lParam) {
@@ -312,7 +429,7 @@ void SciTEBase::CallChildren(SA::Message msg, uintptr_t wParam, intptr_t lParam)
 	wOutput.Call(msg, wParam, lParam);
 }
 
-std::string SciTEBase::GetTranslationToAbout(const char *const propname, bool retainIfNotFound) {
+std::string SciTEBase::GetTranslationToAbout(std::string_view propname, bool retainIfNotFound) {
 #if !defined(GTK)
 	return GUI::UTF8FromString(localiser.Text(propname, retainIfNotFound));
 #else
@@ -333,14 +450,9 @@ void SciTEBase::ViewWhitespace(bool view) {
 }
 
 StyleAndWords SciTEBase::GetStyleAndWords(const char *base) {
-	StyleAndWords sw;
-	std::string fileNameForExtension = ExtensionFileName();
-	std::string sAndW = props.GetNewExpandString(base, fileNameForExtension);
-	sw.styleNumber = atoi(sAndW.c_str());
-	const char *space = strchr(sAndW.c_str(), ' ');
-	if (space)
-		sw.words = space + 1;
-	return sw;
+	const std::string fileNameForExtension = ExtensionFileName();
+	const std::string sAndW = props.GetNewExpandString(base, fileNameForExtension);
+	return StyleAndWords(sAndW);
 }
 
 void SciTEBase::AssignKey(SA::Keys key, SA::KeyMod mods, int cmd) {
@@ -381,7 +493,7 @@ SA::Position SciTEBase::GetCaretInLine() {
 
 std::string SciTEBase::GetLine(SA::Line line) {
 	const SA::Span rangeLine(wEditor.LineStart(line), wEditor.LineEnd(line));
-	return wEditor.StringOfSpan(rangeLine);
+	return wEditor.StringOfRange(rangeLine);
 }
 
 std::string SciTEBase::GetCurrentLine() {
@@ -390,7 +502,7 @@ std::string SciTEBase::GetCurrentLine() {
 	// Allocate buffer, including space for NUL
 	std::string text(len, '\0');
 	// And get the line
-	wEditor.GetCurLine(len, &text[0]);
+	wEditor.GetCurLine(len, text.data());
 	return text;
 }
 
@@ -515,8 +627,12 @@ bool SciTEBase::FindMatchingPreprocCondPosition(
 	return isInside;
 }
 
-static constexpr bool IsBrace(char ch) noexcept {
+namespace {
+
+constexpr bool IsBrace(char ch) noexcept {
 	return ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == '{' || ch == '}';
+}
+
 }
 
 /**
@@ -539,12 +655,11 @@ bool SciTEBase::FindMatchingBracePosition(bool editor, SA::Position &braceAtCare
 	char charBefore = '\0';
 	int styleBefore = 0;
 	const SA::Position lengthDoc = win.Length();
-	TextReader acc(win);
 	if ((lengthDoc > 0) && (caretPos > 0)) {
 		// Check to ensure not matching brace that is part of a multibyte character
 		if (win.PositionBefore(caretPos) == (caretPos - 1)) {
-			charBefore = acc[caretPos - 1];
-			styleBefore = acc.StyleAt(caretPos - 1);
+			charBefore = win.CharacterAt(caretPos - 1);
+			styleBefore = win.UnsignedStyleAt(caretPos - 1);
 		}
 	}
 	// Priority goes to character before caret
@@ -563,8 +678,8 @@ bool SciTEBase::FindMatchingBracePosition(bool editor, SA::Position &braceAtCare
 		// No brace found so check other side
 		// Check to ensure not matching brace that is part of a multibyte character
 		if (win.PositionAfter(caretPos) == (caretPos + 1)) {
-			const char charAfter = acc[caretPos];
-			const int styleAfter = acc.StyleAt(caretPos);
+			const char charAfter = win.CharacterAt(caretPos);
+			const int styleAfter = win.UnsignedStyleAt(caretPos);
 			if (charAfter && IsBrace(charAfter) && ((styleAfter == bracesStyleCheck) || (!bracesStyle))) {
 				braceAtCaret = caretPos;
 				isAfter = false;
@@ -640,15 +755,15 @@ void SciTEBase::SetWindowName() {
 		windowName.insert(0, GUI_TEXT("("));
 		windowName += GUI_TEXT(")");
 	} else if (props.GetInt("title.full.path") == 2) {
-		windowName = FileNameExt().AsInternal();
+		windowName = FileNameExt().AsText();
 		windowName += GUI_TEXT(" ");
 		windowName += localiser.Text("in");
 		windowName += GUI_TEXT(" ");
-		windowName += filePath.Directory().AsInternal();
+		windowName += filePath.Directory().AsText();
 	} else if (props.GetInt("title.full.path") == 1) {
-		windowName = filePath.AsInternal();
+		windowName = filePath.AsText();
 	} else {
-		windowName = FileNameExt().AsInternal();
+		windowName = FileNameExt().AsText();
 	}
 	if (CurrentBufferConst()->isReadOnly)
 		windowName += GUI_TEXT(" |");
@@ -683,11 +798,11 @@ void SciTEBase::SetSelection(SA::Position anchor, SA::Position currentPos) {
 	wEditor.SetSel(anchor, currentPos);
 }
 
-std::string SciTEBase::GetCTag() {
-	const SA::Position lengthDoc = pwFocussed->Length();
-	SA::Position selEnd = pwFocussed->SelectionEnd();
+std::string SciTEBase::GetCTag(GUI::ScintillaWindow *pw) {
+	const SA::Position lengthDoc = pw->Length();
+	SA::Position selEnd = pw->SelectionEnd();
 	SA::Position selStart = selEnd;
-	TextReader acc(*pwFocussed);
+	TextReader acc(*pw);
 	int mustStop = 0;
 	while (!mustStop) {
 		if (selStart < lengthDoc - 1) {
@@ -728,14 +843,22 @@ std::string SciTEBase::GetCTag() {
 	}
 
 	if (selStart < selEnd) {
-		return pwFocussed->StringOfSpan(SA::Span(selStart, selEnd));
-	} else {
-		return std::string();
+		return pw->StringOfRange(SA::Span(selStart, selEnd));
+	}
+	return {};
+}
+
+void SciTEBase::DropSelectionAt(GUI::ScintillaWindow &win, int selection) {
+	if (win.SelectionMode() != SA::SelectionMode::Stream) {
+		return;
+	}
+	if (selection >= 0) {
+		win.DropSelectionN(selection);
 	}
 }
 
 // Default characters that can appear in a word
-bool SciTEBase::iswordcharforsel(char ch) {
+bool SciTEBase::iswordcharforsel(char ch) noexcept {
 	return !strchr("\t\n\r !\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~", ch);
 }
 
@@ -744,16 +867,15 @@ bool SciTEBase::iswordcharforsel(char ch) {
 // Accept path separators '/' and '\', extension separator '.', and ':', MS drive unit
 // separator, and also used for separating the line number for grep. Same for '(' and ')' for cl.
 // Accept '?' and '%' which are used in URL.
-bool SciTEBase::isfilenamecharforsel(char ch) {
+bool SciTEBase::isfilenamecharforsel(char ch) noexcept {
 	return !strchr("\t\n\r \"$'*,;<>[]^`{|}", ch);
 }
 
-bool SciTEBase::islexerwordcharforsel(char ch) {
+bool SciTEBase::islexerwordcharforsel(char ch) noexcept {
 	// If there are no word.characters defined for the current file, fall back on the original function
-	if (wordCharacters.length())
+	if (!wordCharacters.empty())
 		return Contains(wordCharacters, ch);
-	else
-		return iswordcharforsel(ch);
+	return iswordcharforsel(ch);
 }
 
 void SciTEBase::HighlightCurrentWord(bool highlight) {
@@ -778,7 +900,8 @@ void SciTEBase::HighlightCurrentWord(bool highlight) {
 	const bool noUserSelection = sel.start == sel.end;
 	std::string sWordToFind = RangeExtendAndGrab(wCurrent, sel,
 				  &SciTEBase::islexerwordcharforsel);
-	if (sWordToFind.length() == 0 || (sWordToFind.find_first_of("\n\r ") != std::string::npos))
+	const std::string_view whitespace("\n\r ", 4);
+	if (sWordToFind.empty() || (sWordToFind.find_first_of(whitespace) != std::string::npos))
 		return; // No highlight when no selection or multi-lines selection.
 	if (noUserSelection && currentWordHighlight.statesOfDelay == CurrentWordHighlight::StatesOfDelay::noDelay) {
 		// Manage delay before highlight when no user selection but there is word at the caret.
@@ -803,22 +926,22 @@ void SciTEBase::HighlightCurrentWord(bool highlight) {
 }
 
 std::string SciTEBase::GetRangeInUIEncoding(GUI::ScintillaWindow &win, SA::Span span) {
-	return win.StringOfSpan(span);
+	return win.StringOfRange(span);
 }
 
 std::string SciTEBase::GetLine(GUI::ScintillaWindow &win, SA::Line line) {
 	const SA::Position lineStart = win.LineStart(line);
 	const SA::Position lineEnd = win.LineEnd(line);
 	if ((lineStart < 0) || (lineEnd < 0))
-		return std::string();
-	return win.StringOfSpan(SA::Span(lineStart, lineEnd));
+		return {};
+	return win.StringOfRange(SA::Span(lineStart, lineEnd));
 }
 
 void SciTEBase::RangeExtend(
 	GUI::ScintillaWindow &wCurrent,
 	SA::Span &span,
 	bool (SciTEBase::*ischarforsel)(char ch)) {	///< Function returning @c true if the given char. is part of the selection.
-	if (span.start == span.end && ischarforsel) {
+	if (span.start == span.end) {
 		// Empty span and have a function to extend it
 		const SA::Position lengthDoc = wCurrent.Length();
 		TextReader acc(wCurrent);
@@ -841,19 +964,10 @@ std::string SciTEBase::RangeExtendAndGrab(
 	bool stripEol /*=true*/) {
 
 	RangeExtend(wCurrent, span, ischarforsel);
-	std::string selected;
-	if (span.start != span.end) {
-		selected = GetRangeInUIEncoding(wCurrent, span);
-	}
+	std::string selected = GetRangeInUIEncoding(wCurrent, span);
 	if (stripEol) {
-		// Change whole line selected but normally end of line characters not wanted.
-		// Remove possible terminating \r, \n, or \r\n.
-		const size_t sellen = selected.length();
-		if (sellen >= 2 && (selected[sellen - 2] == '\r' && selected[sellen - 1] == '\n')) {
-			selected.erase(sellen - 2);
-		} else if (sellen >= 1 && (selected[sellen - 1] == '\r' || selected[sellen - 1] == '\n')) {
-			selected.erase(sellen - 1);
-		}
+		// Whole line may be selected but normally end of line characters not wanted.
+		StripEOL(selected);
 	}
 
 	return selected;
@@ -861,11 +975,10 @@ std::string SciTEBase::RangeExtendAndGrab(
 
 /**
  * If there is selected text, either in the editor or the output pane,
- * put the selection in the @a sel buffer, up to @a len characters.
+ * return the selected text.
  * Otherwise, try and select characters around the caret, as long as they are OK
  * for the @a ischarforsel function.
- * Remove the last two character controls from the result, as they are likely
- * to be CR and/or LF.
+ * For @a stripEol, remove one trailing line end if present.
  */
 std::string SciTEBase::SelectionExtend(
 	bool (SciTEBase::*ischarforsel)(char ch),	///< Function returning @c true if the given char. is part of the selection.
@@ -884,28 +997,28 @@ std::string SciTEBase::SelectionFilename() {
 }
 
 void SciTEBase::SelectionIntoProperties() {
-	std::string currentSelection = SelectionExtend(nullptr, false);
+	const SA::Span range = pwFocussed->SelectionSpan();
+
+	const std::string currentSelection = GetRangeInUIEncoding(*pwFocussed, range);
 	props.Set("CurrentSelection", currentSelection);
 
-	std::string word = SelectionWord();
+	const std::string word = SelectionWord();
 	props.Set("CurrentWord", word);
 
-	const SA::Span range = PaneFocused().SelectionSpan();
-	props.Set("SelectionStartLine", std::to_string(PaneFocused().LineFromPosition(range.start) + 1));
-	props.Set("SelectionStartColumn", std::to_string(PaneFocused().Column(range.start) + 1));
-	props.Set("SelectionEndLine", std::to_string(PaneFocused().LineFromPosition(range.end) + 1));
-	props.Set("SelectionEndColumn", std::to_string(PaneFocused().Column(range.end) + 1));
+	props.Set("SelectionStartLine", std::to_string(pwFocussed->LineFromPosition(range.start) + 1));
+	props.Set("SelectionStartColumn", std::to_string(pwFocussed->Column(range.start) + 1));
+	props.Set("SelectionEndLine", std::to_string(pwFocussed->LineFromPosition(range.end) + 1));
+	props.Set("SelectionEndColumn", std::to_string(pwFocussed->Column(range.end) + 1));
 }
 
 void SciTEBase::SelectionIntoFind(bool stripEol /*=true*/) {
-	std::string sel = SelectionWord(stripEol);
-	if (sel.length() && (sel.find_first_of("\r\n") == std::string::npos)) {
+	const std::string sel = SelectionWord(stripEol);
+	if (!sel.empty() && (sel.find_first_of("\r\n") == std::string::npos)) {
 		// The selection does not include a new line, so is likely to be
 		// the expression to search...
 		findWhat = sel;
 		if (unSlash) {
-			std::string slashedFind = Slash(findWhat, false);
-			findWhat = slashedFind;
+			findWhat = Slash(findWhat, false);
 		}
 	}
 	// else findWhat remains the same as last time.
@@ -935,19 +1048,21 @@ std::string SciTEBase::EncodeString(const std::string &s) {
 	return s;
 }
 
-static std::string UnSlashAsNeeded(const std::string &s, bool escapes, bool regularExpression) {
+namespace {
+
+std::string UnSlashAsNeeded(const std::string &s, bool escapes, bool regularExpression) {
 	if (escapes) {
 		if (regularExpression) {
 			// For regular expressions, the only escape sequences allowed start with \0
 			// Other sequences, like \t, are handled by the RE engine.
 			return UnSlashLowOctalString(s);
-		} else {
-			// C style escapes allowed
-			return UnSlashString(s);
 		}
-	} else {
-		return s;
+		// C style escapes allowed
+		return UnSlashString(s);
 	}
+	return s;
+}
+
 }
 
 void SciTEBase::RemoveFindMarks() {
@@ -999,10 +1114,10 @@ void SciTEBase::MarkAll(MarkPurpose purpose) {
 		CurrentBuffer()->findMarks = Buffer::FindMarks::marked;
 		const std::string_view findIndicatorString = props.Get("find.mark.indicator");
 		IndicatorDefinition findIndicator(findIndicatorString);
-		if (!findIndicatorString.length()) {
+		if (findIndicatorString.empty()) {
 			findIndicator.style = SA::IndicatorStyle::RoundBox;
 			const std::string_view findMark = props.Get("find.mark");
-			if (findMark.length())
+			if (!findMark.empty())
 				findIndicator.colour = ColourFromString(findMark);
 			findIndicator.fillAlpha = alphaIndicator;
 			findIndicator.under = underIndicator;
@@ -1012,7 +1127,7 @@ void SciTEBase::MarkAll(MarkPurpose purpose) {
 	}
 
 	const std::string findTarget = UnSlashAsNeeded(EncodeString(findWhat), unSlash, regExp);
-	if (findTarget.length() == 0) {
+	if (findTarget.empty()) {
 		return;
 	}
 
@@ -1061,7 +1176,7 @@ int SciTEBase::FilterSearch() {
 
 void SciTEBase::FailedSaveMessageBox(const FilePath &filePathSaving) {
 	const GUI::gui_string msg = LocaliseMessage(
-					    "Could not save file \"^0\".", filePathSaving.AsInternal());
+					    "Could not save file \"^0\".", filePathSaving.AsText());
 	WindowMessageBox(wSciTE, msg);
 }
 
@@ -1069,9 +1184,28 @@ bool SciTEBase::FindReplaceAdvanced() const {
 	return props.GetInt("find.replace.advanced");
 }
 
-SA::Position SciTEBase::FindInTarget(const std::string &findWhatText, SA::Span range) {
+SA::Position SciTEBase::FindInTarget(const std::string &findWhatText, SA::Span range, bool notEmptyAtStartRegEx) {
 	wEditor.SetTarget(range);
 	SA::Position posFind = wEditor.SearchInTarget(findWhatText);
+	if (notEmptyAtStartRegEx) {
+		if ((posFind == range.start) && (wEditor.TargetEnd() == posFind)) {
+			if (range.start == range.end) {
+				return SA::InvalidPosition;
+			} else if (range.start < range.end) {
+				range.start = wEditor.PositionAfter(range.start);
+				if (range.start > range.end) {
+					return SA::InvalidPosition;
+				}
+			} else {
+				range.start = wEditor.PositionBefore(range.start);
+				if (range.start < range.end) {
+					return SA::InvalidPosition;
+				}
+			}
+			wEditor.SetTarget(range);
+			posFind = wEditor.SearchInTarget(findWhatText);
+		}
+	}
 	while (findInStyle && (posFind >= 0) && (findStyle != wEditor.UnsignedStyleAt(posFind))) {
 		if (range.start < range.end) {
 			wEditor.SetTarget(SA::Span(posFind + 1, range.end));
@@ -1123,12 +1257,12 @@ void SciTEBase::ScrollEditorIfNeeded() {
 }
 
 SA::Position SciTEBase::FindNext(bool reverseDirection, bool showWarnings, bool allowRegExp) {
-	if (findWhat.length() == 0) {
+	if (findWhat.empty()) {
 		Find();
 		return -1;
 	}
 	const std::string findTarget = UnSlashAsNeeded(EncodeString(findWhat), unSlash, regExp);
-	if (findTarget.length() == 0)
+	if (findTarget.empty())
 		return -1;
 
 	const SA::Position lengthDoc = wEditor.Length();
@@ -1138,15 +1272,17 @@ SA::Position SciTEBase::FindNext(bool reverseDirection, bool showWarnings, bool 
 		rangeSearch = SA::Span(rangeSelection.start, 0);
 	}
 
-	wEditor.SetSearchFlags(SearchFlags(allowRegExp && regExp));
-	SA::Position posFind = FindInTarget(findTarget, rangeSearch);
+	const bool performRegExp = regExp && allowRegExp;
+	wEditor.SetSearchFlags(SearchFlags(performRegExp));
+	const bool notEmptyAtStartRegEx = performRegExp && (rangeSelection.Length() == 0);
+	SA::Position posFind = FindInTarget(findTarget, rangeSearch, notEmptyAtStartRegEx);
 	if (posFind == -1 && wrapFind) {
 		// Failed to find in indicated direction
 		// so search from the beginning (forward) or from the end (reverse)
 		// unless wrapFind is false
 		const SA::Span rangeAll = reverseDirection ?
 					   SA::Span(lengthDoc, 0) : SA::Span(0, lengthDoc);
-		posFind = FindInTarget(findTarget, rangeAll);
+		posFind = FindInTarget(findTarget, rangeAll, false);
 		WarnUser(warnFindWrapped);
 	}
 	if (posFind < 0) {
@@ -1212,7 +1348,7 @@ void SciTEBase::ReplaceOnce(bool showWarnings) {
 
 intptr_t SciTEBase::DoReplaceAll(bool inSelection) {
 	const std::string findTarget = UnSlashAsNeeded(EncodeString(findWhat), unSlash, regExp);
-	if (findTarget.length() == 0) {
+	if (findTarget.empty()) {
 		return -1;
 	}
 
@@ -1247,14 +1383,14 @@ intptr_t SciTEBase::DoReplaceAll(bool inSelection) {
 
 	const std::string replaceTarget = UnSlashAsNeeded(EncodeString(replaceWhat), unSlash, regExp);
 	wEditor.SetSearchFlags(SearchFlags(regExp));
-	SA::Position posFind = FindInTarget(findTarget, rangeSearch);
+	SA::Position posFind = FindInTarget(findTarget, rangeSearch, false);
 	if ((posFind >= 0) && (posFind <= rangeSearch.end)) {
 		SA::Position lastMatch = posFind;
 		intptr_t replacements = 0;
-		wEditor.BeginUndoAction();
+		UndoBlock ub(wEditor);
 		// Replacement loop
 		while (posFind >= 0) {
-			const SA::Position lenTarget = wEditor.TargetEnd() - wEditor.TargetStart();
+			const SA::Position lenTarget = wEditor.TargetEnd() - posFind;
 			if (inSelection && countSelections > 1) {
 				// We must check that the found target is entirely inside a selection
 				bool insideASelection = false;
@@ -1271,14 +1407,16 @@ intptr_t SciTEBase::DoReplaceAll(bool inSelection) {
 						// Run off the end of the document/selection with an empty match
 						posFind = -1;
 					} else {
-						posFind = FindInTarget(findTarget, SA::Span(lastMatch, rangeSearch.end));
+						posFind = FindInTarget(findTarget, SA::Span(lastMatch, rangeSearch.end), false);
 					}
 					continue;	// No replacement
 				}
 			}
 			SA::Position lenReplaced = replaceTarget.length();
+			bool notEmptyAtStartRegEx = false;
 			if (regExp) {
 				lenReplaced = wEditor.ReplaceTargetRE(replaceTarget);
+				notEmptyAtStartRegEx = lenTarget <= 0;
 			} else {
 				wEditor.ReplaceTarget(replaceTarget);
 			}
@@ -1287,14 +1425,11 @@ intptr_t SciTEBase::DoReplaceAll(bool inSelection) {
 			// For the special cases of start of line and end of line
 			// something better could be done but there are too many special cases
 			lastMatch = posFind + lenReplaced;
-			if (lenTarget <= 0) {
-				lastMatch = wEditor.PositionAfter(lastMatch);
-			}
 			if (lastMatch >= rangeSearch.end) {
 				// Run off the end of the document/selection with an empty match
 				posFind = -1;
 			} else {
-				posFind = FindInTarget(findTarget, SA::Span(lastMatch, rangeSearch.end));
+				posFind = FindInTarget(findTarget, SA::Span(lastMatch, rangeSearch.end), notEmptyAtStartRegEx);
 			}
 			replacements++;
 		}
@@ -1304,7 +1439,6 @@ intptr_t SciTEBase::DoReplaceAll(bool inSelection) {
 		} else {
 			SetSelection(lastMatch, lastMatch);
 		}
-		wEditor.EndUndoAction();
 		return replacements;
 	}
 	return 0;
@@ -1362,22 +1496,9 @@ void SciTEBase::UIClosed() {
 void SciTEBase::UIHasFocus() {
 }
 
-void SciTEBase::OutputAppendString(const char *s, SA::Position len) {
-	if (len == -1)
-		len = strlen(s);
-	wOutput.AppendText(len, s);
-	if (scrollOutput) {
-		const SA::Line line = wOutput.LineCount();
-		const SA::Position lineStart = wOutput.LineStart(line);
-		wOutput.GotoPos(lineStart);
-	}
-}
-
-void SciTEBase::OutputAppendStringSynchronised(const char *s, SA::Position len) {
+void SciTEBase::OutputAppendStringSynchronised(std::string_view s) {
 	// This may be called from secondary thread so always use Send instead of Call
-	if (len == -1)
-		len = strlen(s);
-	wOutput.Send(SCI_APPENDTEXT, len, SptrFromString(s));
+	wOutput.Send(SCI_APPENDTEXT, s.length(), SptrFromString(s.data()));
 	if (scrollOutput) {
 		const SA::Line line = wOutput.Send(SCI_GETLINECOUNT);
 		const SA::Position lineStart = wOutput.Send(SCI_POSITIONFROMLINE, line);
@@ -1390,8 +1511,8 @@ void SciTEBase::Execute() {
 	dirNameForExecute = FilePath();
 	bool displayParameterDialog = false;
 	parameterisedCommand = "";
-	for (size_t ic = 0; ic < jobQueue.commandMax; ic++) {
-		if (StartsWith(jobQueue.jobQueue[ic].command, "*")) {
+	for (size_t ic = 0; ic < JobQueue::commandMax; ic++) {
+		if (jobQueue.jobQueue[ic].command.starts_with("*")) {
 			displayParameterDialog = true;
 			jobQueue.jobQueue[ic].command.erase(0, 1);
 			parameterisedCommand = jobQueue.jobQueue[ic].command;
@@ -1408,7 +1529,7 @@ void SciTEBase::Execute() {
 	} else {
 		ParamGrab();
 	}
-	for (size_t ic = 0; ic < jobQueue.commandMax; ic++) {
+	for (size_t ic = 0; ic < JobQueue::commandMax; ic++) {
 		if (jobQueue.jobQueue[ic].jobType != JobSubsystem::grep) {
 			jobQueue.jobQueue[ic].command = props.Expand(jobQueue.jobQueue[ic].command);
 		}
@@ -1431,29 +1552,6 @@ void SciTEBase::Execute() {
 	}
 	CheckMenus();
 	dirNameAtExecute = filePath.Directory();
-}
-
-void SciTEBase::SetOutputVisibility(bool show) {
-	if (show) {
-		if (heightOutput <= 0) {
-			if (previousHeightOutput < 20) {
-				if (splitVertical)
-					heightOutput = NormaliseSplit(300);
-				else
-					heightOutput = NormaliseSplit(100);
-				previousHeightOutput = heightOutput;
-			} else {
-				heightOutput = NormaliseSplit(previousHeightOutput);
-			}
-		}
-	} else {
-		if (heightOutput > 0) {
-			heightOutput = NormaliseSplit(0);
-			WindowSetFocus(wEditor);
-		}
-	}
-	SizeSubWindows();
-	Redraw();
 }
 
 // Background threads that are send text to the output pane want it to be made visible.
@@ -1543,22 +1641,22 @@ void SciTEBase::BookmarkSelectAll() {
 	}
 }
 
-GUI::Rectangle SciTEBase::GetClientRectangle() {
+GUI::Rectangle SciTEBase::GetClientRectangle() const noexcept {
 	return wContent.GetClientPosition();
 }
 
-void SciTEBase::Redraw() {
+void SciTEBase::Redraw() noexcept {
 	wSciTE.InvalidateAll();
 	wEditor.InvalidateAll();
 	wOutput.InvalidateAll();
 }
 
-std::string SciTEBase::GetNearestWords(const char *wordStart, size_t searchLen,
-				       const char *separators, bool ignoreCase /*=false*/, bool exactLen /*=false*/) {
-	std::string words;
-	while (words.empty() && *separators) {
-		words = apis.GetNearestWords(wordStart, searchLen, ignoreCase, *separators, exactLen);
-		separators++;
+StringVector SciTEBase::GetNearestWords(std::string_view word,
+				       std::string_view separators, bool ignoreCase /*=false*/, bool exactLen /*=false*/) {
+	StringVector words;
+	while (words.empty() && !separators.empty()) {
+		words = apis.GetNearestWords(word, ignoreCase, separators.front(), exactLen);
+		separators.remove_prefix(1);
 	}
 	return words;
 }
@@ -1568,23 +1666,22 @@ void SciTEBase::FillFunctionDefinition(SA::Position pos /*= -1*/) {
 		lastPosCallTip = pos;
 	}
 	if (apis) {
-		std::string words = GetNearestWords(currentCallTipWord.c_str(), currentCallTipWord.length(),
-						    calltipParametersStart.c_str(), callTipIgnoreCase, true);
+		StringVector words = GetNearestWords(currentCallTipWord, calltipParametersStart, callTipIgnoreCase, true);
 		if (words.empty())
 			return;
 		// Counts how many call tips
-		maxCallTips = static_cast<int>(std::count(words.begin(), words.end(), ' ') + 1);
+		maxCallTips = words.size();
 
 		// Should get current api definition
-		std::string word = apis.GetNearestWord(currentCallTipWord.c_str(), currentCallTipWord.length(),
+		const std::string word = apis.GetNearestWord(currentCallTipWord,
 						       callTipIgnoreCase, calltipWordCharacters, currentCallTip);
-		if (word.length()) {
+		if (!word.empty()) {
 			functionDefinition = word;
 			if (maxCallTips > 1) {
 				functionDefinition.insert(0, "\001");
 			}
 
-			if (calltipEndDefinition != "") {
+			if (!calltipEndDefinition.empty()) {
 				const size_t posEndDef = functionDefinition.find(calltipEndDefinition);
 				if (maxCallTips > 1) {
 					if (posEndDef != std::string::npos) {
@@ -1692,15 +1789,14 @@ void SciTEBase::ContinueCallTip() {
 	while ((endHighlight < functionDefinition.length()) && !Contains(calltipParametersSeparators, functionDefinition[endHighlight]) && !Contains(calltipParametersEnd, functionDefinition[endHighlight]))
 		endHighlight++;
 	if (callTipUseEscapes) {
-		std::string sPreHighlight = functionDefinition.substr(0, startHighlight);
-		std::vector<char> vPreHighlight(sPreHighlight.c_str(), sPreHighlight.c_str() + sPreHighlight.length() + 1);
-		const size_t unslashedStartHighlight = UnSlash(&vPreHighlight[0]);
+		const std::string sPreHighlight = UnSlashString(functionDefinition.substr(0, startHighlight));
+		const size_t unslashedStartHighlight = sPreHighlight.length();
 
 		size_t unslashedEndHighlight = unslashedStartHighlight;
 		if (startHighlight < endHighlight) {
-			std::string sHighlight = functionDefinition.substr(startHighlight, endHighlight - startHighlight);
-			std::vector<char> vHighlight(sHighlight.c_str(), sHighlight.c_str() + sHighlight.length() + 1);
-			unslashedEndHighlight = unslashedStartHighlight + UnSlash(&vHighlight[0]);
+			const std::string sHighlight = UnSlashString(
+				functionDefinition.substr(startHighlight, endHighlight - startHighlight));
+			unslashedEndHighlight = unslashedStartHighlight + sHighlight.length();
 		}
 
 		startHighlight = unslashedStartHighlight;
@@ -1710,25 +1806,23 @@ void SciTEBase::ContinueCallTip() {
 	wEditor.CallTipSetHlt(startHighlight, endHighlight);
 }
 
-std::string SciTEBase::EliminateDuplicateWords(const std::string &words) {
+namespace {
+
+std::string EliminateDuplicateWords(const StringVector &words) {
 	std::set<std::string> wordSet;
 	std::string wordsOut;
 
-	size_t current = 0;
-	while (current < words.length()) {
-		const size_t afterWord = words.find(' ', current);
-		const std::string word(words, current, afterWord - current);
+	for (const std::string &word : words) {
 		std::pair<std::set<std::string>::iterator, bool> result = wordSet.insert(word);
 		if (result.second) {
 			if (!wordsOut.empty())
 				wordsOut += ' ';
 			wordsOut += word;
 		}
-		current = afterWord;
-		if (current < words.length())
-			current++;
 	}
 	return wordsOut;
+}
+
 }
 
 bool SciTEBase::StartAutoComplete() {
@@ -1745,8 +1839,8 @@ bool SciTEBase::StartAutoComplete() {
 
 	const std::string root = line.substr(startword, current - startword);
 	if (apis) {
-		const std::string words = GetNearestWords(root.c_str(), root.length(),
-						    calltipParametersStart.c_str(), autoCompleteIgnoreCase);
+		const StringVector words = GetNearestWords(root, calltipParametersStart,
+			autoCompleteIgnoreCase);
 		if (!words.empty()) {
 			std::string wordsUnique = EliminateDuplicateWords(words);
 			wEditor.AutoCSetSeparator(' ');
@@ -1793,7 +1887,7 @@ bool SciTEBase::StartAutoCompleteWord(bool onlyOneWord) {
 				wordEnd++;
 			const SA::Position wordLength = wordEnd - posFind;
 			if (wordLength > rootLength) {
-				const std::string word = wEditor.StringOfSpan(SA::Span(posFind, wordEnd));
+				const std::string word = wEditor.StringOfRange(SA::Span(posFind, wordEnd));
 				if (wordList.Add(word)) {
 					if (onlyOneWord && wordList.Count() > 1) {
 						return true;
@@ -1805,19 +1899,10 @@ bool SciTEBase::StartAutoCompleteWord(bool onlyOneWord) {
 		posFind = wEditor.SearchInTarget(root);
 	}
 	if ((wordList.Count() != 0) && (!onlyOneWord || (wordList.MinWordLength() > static_cast<size_t>(rootLength)))) {
-		// Protect spaces by temporarily transforming to \001
-		std::string wordsNear = wordList.Get();
-		std::replace(wordsNear.begin(), wordsNear.end(), ' ', '\001');
-		StringList wl(true);
-		wl.Set(wordsNear.c_str());
-		std::string acText = wl.GetNearestWords("", 0, autoCompleteIgnoreCase);
-		// Use \n as word separator
-		std::replace(acText.begin(), acText.end(), ' ', '\n');
-		// Return spaces from \001
-		std::replace(acText.begin(), acText.end(), '\001', ' ');
+		const std::string wordsNear = wordList.Sorted(autoCompleteIgnoreCase);
 		wEditor.AutoCSetSeparator('\n');
 		wEditor.AutoCSetMaxHeight(autoCompleteVisibleItemCount);
-		wEditor.AutoCShow(rootLength, acText.c_str());
+		wEditor.AutoCShow(rootLength, wordsNear.c_str());
 	} else {
 		wEditor.AutoCCancel();
 	}
@@ -1835,6 +1920,7 @@ bool SciTEBase::PerformInsertAbbreviation() {
 
 	const SA::Position selStart = wEditor.SelectionStart();
 	SA::Position selLength = wEditor.SelectionEnd() - selStart;
+	SA::Position selCollapse = -1;
 	SA::Position caretPos = -1; // caret position
 	SA::Line currentLineNumber = wEditor.LineFromPosition(selStart);
 	int indent = 0;
@@ -1844,7 +1930,7 @@ bool SciTEBase::PerformInsertAbbreviation() {
 	bool isIndent = true;
 	const SA::EndOfLine eolMode = wEditor.EOLMode();
 
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 
 	// add temporary characters around the selection for correct line indentation
 	// if there are tabs or spaces at the beginning or end of the selection
@@ -1856,6 +1942,17 @@ bool SciTEBase::PerformInsertAbbreviation() {
 	}
 
 	wEditor.GotoPos(selStart);
+
+	size_t lastPipe = expbuflen; // position of last '|'
+	for (size_t i = 0; i < expbuflen; i++) {
+		if (expbuf[i] == '|') {
+			if (i < (expbuflen - 1) && expbuf[i + 1] == '|') {
+				i++;
+			} else {
+				lastPipe = i;
+			}
+		}
+	}
 
 	// add the abbreviation one character at a time
 	for (size_t i = 0; i < expbuflen; i++) {
@@ -1872,6 +1969,10 @@ bool SciTEBase::PerformInsertAbbreviation() {
 					// put '|' into the line
 					abbrevText += c;
 					i++;
+				} else if (i != lastPipe) {
+					if (selCollapse == -1) {
+						selCollapse = wEditor.CurrentPos();
+					}
 				} else if (caretPos == -1) {
 					caretPos = wEditor.CurrentPos();
 
@@ -1918,9 +2019,12 @@ bool SciTEBase::PerformInsertAbbreviation() {
 	selLength--;
 
 	// restore selection
-	wEditor.SetSelectionEnd(caretPos + selLength);
+	if (selCollapse == -1) {
+		wEditor.SetSelectionEnd(caretPos + selLength);
+	} else {
+		wEditor.SetEmptySelection(selCollapse);
+	}
 
-	wEditor.EndUndoAction();
 	return true;
 }
 
@@ -1960,7 +2064,7 @@ bool SciTEBase::StartExpandAbbreviation() {
 	bool isIndent = true;
 	const SA::EndOfLine eolMode = wEditor.EOLMode();
 
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 
 	// add a temporary character for correct line indentation
 	// if there are tabs or spaces after the caret
@@ -2020,7 +2124,6 @@ bool SciTEBase::StartExpandAbbreviation() {
 		wEditor.GotoPos(caretPos);
 	}
 
-	wEditor.EndUndoAction();
 	return true;
 }
 
@@ -2034,10 +2137,10 @@ bool SciTEBase::StartBlockComment() {
 	const bool placeCommentsAtLineStart = props.GetInt(commentAtLineStart) != 0;
 
 	std::string comment = props.GetString(base);
-	if (comment == "") { // user friendly error message box
+	if (comment.empty()) { // user friendly error message box
 		GUI::gui_string sBase = GUI::StringFromUTF8(base);
 		GUI::gui_string error = LocaliseMessage(
-						"Block comment variable '^0' is not defined in SciTE *.properties!", sBase.c_str());
+						"Block comment variable '^0' is not defined in SciTE *.properties!", sBase);
 		WindowMessageBox(wSciTE, error);
 		return true;
 	}
@@ -2056,7 +2159,7 @@ bool SciTEBase::StartBlockComment() {
 	if ((lines > 0) &&
 			(selectionEnd == wEditor.LineStart(selEndLine)))
 		selEndLine--;
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 	for (SA::Line i = selStartLine; i <= selEndLine; i++) {
 		const SA::Position lineStart = wEditor.LineStart(i);
 		SA::Position lineIndent = lineStart;
@@ -2064,13 +2167,13 @@ bool SciTEBase::StartBlockComment() {
 		if (!placeCommentsAtLineStart) {
 			lineIndent = GetLineIndentPosition(i);
 		}
-		std::string linebuf = wEditor.StringOfSpan(SA::Span(lineIndent, lineEnd));
+		std::string linebuf = wEditor.StringOfRange(SA::Span(lineIndent, lineEnd));
 		// empty lines are not commented
-		if (linebuf.length() < 1)
+		if (linebuf.empty())
 			continue;
-		if (StartsWith(linebuf, comment.c_str())) {
+		if (linebuf.starts_with(comment)) {
 			SA::Position commentLength = comment.length();
-			if (StartsWith(linebuf, longComment.c_str())) {
+			if (linebuf.starts_with(longComment)) {
 				// Removing comment with space after it.
 				commentLength = longCommentLength;
 			}
@@ -2101,7 +2204,6 @@ bool SciTEBase::StartBlockComment() {
 	} else {
 		wEditor.SetSel(selectionStart, selectionEnd);
 	}
-	wEditor.EndUndoAction();
 	return true;
 }
 
@@ -2132,13 +2234,13 @@ bool SciTEBase::StartBoxComment() {
 	std::string startComment = props.GetString(startBase);
 	std::string middleComment = props.GetString(middleBase);
 	std::string endComment = props.GetString(endBase);
-	if (startComment == "" || middleComment == "" || endComment == "") {
-		GUI::gui_string sStart = GUI::StringFromUTF8(startBase);
-		GUI::gui_string sMiddle = GUI::StringFromUTF8(middleBase);
-		GUI::gui_string sEnd = GUI::StringFromUTF8(endBase);
+	if (startComment.empty() || middleComment.empty() || endComment.empty()) {
+		const GUI::gui_string sStart = GUI::StringFromUTF8(startBase);
+		const GUI::gui_string sMiddle = GUI::StringFromUTF8(middleBase);
+		const GUI::gui_string sEnd = GUI::StringFromUTF8(endBase);
 		GUI::gui_string error = LocaliseMessage(
 						"Box comment variables '^0', '^1' and '^2' are not defined in SciTE *.properties!",
-						sStart.c_str(), sMiddle.c_str(), sEnd.c_str());
+						sStart, sMiddle, sEnd);
 		WindowMessageBox(wSciTE, error);
 		return true;
 	}
@@ -2166,11 +2268,11 @@ bool SciTEBase::StartBoxComment() {
 	const SA::Position middleCommentLength = middleComment.length();
 	const SA::Position endCommentLength = endComment.length();
 
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 
 	// Insert startComment if needed
 	SA::Position lineStart = wEditor.LineStart(selStartLine);
-	std::string tempString = wEditor.StringOfSpan(SA::Span(lineStart, lineStart + startCommentLength));
+	std::string tempString = wEditor.StringOfRange(SA::Span(lineStart, lineStart + startCommentLength));
 	if (startComment != tempString) {
 		wEditor.InsertText(lineStart, startComment.c_str());
 		selectionStart += startCommentLength;
@@ -2180,7 +2282,7 @@ bool SciTEBase::StartBoxComment() {
 	if (lines <= 1) {
 		// Only a single line was selected, so just append whitespace + end-comment at end of line if needed
 		const SA::Position lineEnd = wEditor.LineEnd(selEndLine);
-		tempString = wEditor.StringOfSpan(SA::Span(lineEnd - endCommentLength, lineEnd));
+		tempString = wEditor.StringOfRange(SA::Span(lineEnd - endCommentLength, lineEnd));
 		if (endComment != tempString) {
 			endComment.insert(0, whiteSpace);
 			wEditor.InsertText(lineEnd, endComment.c_str());
@@ -2189,7 +2291,7 @@ bool SciTEBase::StartBoxComment() {
 		// More than one line selected, so insert middleComments where needed
 		for (SA::Line i = selStartLine + 1; i < selEndLine; i++) {
 			lineStart = wEditor.LineStart(i);
-			tempString = wEditor.StringOfSpan(SA::Span(lineStart, lineStart + middleCommentLength));
+			tempString = wEditor.StringOfRange(SA::Span(lineStart, lineStart + middleCommentLength));
 			if (middleComment != tempString) {
 				wEditor.InsertText(lineStart, middleComment.c_str());
 				selectionEnd += middleCommentLength;
@@ -2201,9 +2303,9 @@ bool SciTEBase::StartBoxComment() {
 		// and end-comment tag after the last line (extra logic is necessary to
 		// deal with the case that user selected the end-comment tag)
 		lineStart = wEditor.LineStart(selEndLine);
-		tempString = wEditor.StringOfSpan(SA::Span(lineStart, lineStart + endCommentLength));
+		tempString = wEditor.StringOfRange(SA::Span(lineStart, lineStart + endCommentLength));
 		if (endComment != tempString) {
-			tempString = wEditor.StringOfSpan(SA::Span(lineStart, lineStart + middleCommentLength));
+			tempString = wEditor.StringOfRange(SA::Span(lineStart, lineStart + middleCommentLength));
 			if (middleComment != tempString) {
 				wEditor.InsertText(lineStart, middleComment.c_str());
 				selectionEnd += middleCommentLength;
@@ -2212,7 +2314,7 @@ bool SciTEBase::StartBoxComment() {
 			// And since we didn't find the end-comment string yet, we need to check the *next* line
 			//  to see if it's necessary to insert an end-comment string and a linefeed there....
 			lineStart = wEditor.LineStart(selEndLine + 1);
-			tempString = wEditor.StringOfSpan(SA::Span(lineStart, lineStart + endCommentLength));
+			tempString = wEditor.StringOfRange(SA::Span(lineStart, lineStart + endCommentLength));
 			if (endComment != tempString) {
 				endComment += eol;
 				wEditor.InsertText(lineStart, endComment.c_str());
@@ -2228,8 +2330,6 @@ bool SciTEBase::StartBoxComment() {
 		wEditor.SetSel(selectionStart, selectionEnd);
 	}
 
-	wEditor.EndUndoAction();
-
 	return true;
 }
 
@@ -2243,12 +2343,12 @@ bool SciTEBase::StartStreamComment() {
 	endBase += lexerName;
 	std::string startComment = props.GetString(startBase);
 	std::string endComment = props.GetString(endBase);
-	if (startComment == "" || endComment == "") {
-		GUI::gui_string sStart = GUI::StringFromUTF8(startBase);
-		GUI::gui_string sEnd = GUI::StringFromUTF8(endBase);
+	if (startComment.empty() || endComment.empty()) {
+		const GUI::gui_string sStart = GUI::StringFromUTF8(startBase);
+		const GUI::gui_string sEnd = GUI::StringFromUTF8(endBase);
 		GUI::gui_string error = LocaliseMessage(
 						"Stream comment variables '^0' and '^1' are not defined in SciTE *.properties!",
-						sStart.c_str(), sEnd.c_str());
+						sStart, sEnd);
 		WindowMessageBox(wSciTE, error);
 		return true;
 	}
@@ -2267,7 +2367,7 @@ bool SciTEBase::StartStreamComment() {
 		if (selection.start == selection.end)
 			return true; // caret is located _between_ words
 	}
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 	wEditor.InsertText(selection.start, startComment.c_str());
 	selection.end += startCommentLength;
 	selection.start += startCommentLength;
@@ -2279,7 +2379,6 @@ bool SciTEBase::StartStreamComment() {
 	} else {
 		wEditor.SetSel(selection.start, selection.end);
 	}
-	wEditor.EndUndoAction();
 	return true;
 }
 
@@ -2301,9 +2400,11 @@ SA::Position SciTEBase::GetCurrentColumnNumber() {
 	       wEditor.SelectionNCaretVirtualSpace(mainSel);
 }
 
-SA::Line SciTEBase::GetCurrentScrollPosition() {
+ScrollDocWithOffset SciTEBase::GetCurrentScrollPosition() {
 	const SA::Line lineDisplayTop = wEditor.FirstVisibleLine();
-	return wEditor.DocLineFromVisible(lineDisplayTop);
+	const SA::Line lineDocTop = wEditor.DocLineFromVisible(lineDisplayTop);
+	const SA::Line subLineTop = lineDisplayTop - wEditor.VisibleFromDocLine(lineDocTop);
+	return { lineDocTop, subLineTop };
 }
 
 /**
@@ -2312,11 +2413,19 @@ SA::Line SciTEBase::GetCurrentScrollPosition() {
 void SciTEBase::SetTextProperties(
 	PropSetFile &ps) {			///< Property set to update.
 
-	std::string ro = GUI::UTF8FromString(localiser.Text("READ"));
-	ps.Set("ReadOnly", CurrentBuffer()->isReadOnly ? ro.c_str() : "");
+	const std::string ro = GUI::UTF8FromString(localiser.Text("READ"));
+	ps.Set("ReadOnly", CurrentBuffer()->isReadOnly ? ro : "");
 
-	const SA::EndOfLine eolMode = wEditor.EOLMode();
-	ps.Set("EOLMode", eolMode == SA::EndOfLine::CrLf ? "CR+LF" : (eolMode == SA::EndOfLine::Lf ? "LF" : "CR"));
+	ps.Set("EOLMode", [](auto eolMode) {
+		switch (eolMode) {
+		case SA::EndOfLine::CrLf:
+			return "CR+LF";
+		case SA::EndOfLine::Cr:
+			return "CR";
+		default:
+			return "LF";
+		}
+	}(wEditor.EOLMode()));
 
 	ps.Set("BufferLength", std::to_string(LengthDocument()));
 
@@ -2362,10 +2471,11 @@ void SciTEBase::UpdateStatusBar(bool bUpdateSlowData) {
 		propsStatus.Set("LineNumber", std::to_string(GetCurrentLineNumber() + 1));
 		propsStatus.Set("ColumnNumber", std::to_string(GetCurrentColumnNumber() + 1));
 		propsStatus.Set("OverType", wEditor.Overtype() ? "OVR" : "INS");
+		propsStatus.Set("ZoomFactor", std::to_string(wEditor.Zoom()));
 
 		const std::string sbKey = "statusbar.text." + std::to_string(sbNum);
 		std::string msg = propsStatus.GetExpandedString(sbKey);
-		if (msg.size() && sbValue != msg) {	// To avoid flickering, update only if needed
+		if ((!msg.empty()) && (sbValue != msg)) {	// To avoid flickering, update only if needed
 			SetStatusBarText(msg.c_str());
 			sbValue = msg;
 		}
@@ -2419,7 +2529,9 @@ SA::Position SciTEBase::GetLineIndentPosition(SA::Line line) {
 	return wEditor.LineIndentPosition(line);
 }
 
-static std::string CreateIndentation(int indent, int tabSize, bool insertSpaces) {
+namespace {
+
+std::string CreateIndentation(int indent, int tabSize, bool insertSpaces) {
 	std::string indentation;
 	if (!insertSpaces) {
 		while (indent >= tabSize) {
@@ -2434,8 +2546,10 @@ static std::string CreateIndentation(int indent, int tabSize, bool insertSpaces)
 	return indentation;
 }
 
+}
+
 void SciTEBase::ConvertIndentation(int tabSize, int useTabs) {
-	wEditor.BeginUndoAction();
+	UndoBlock ub(wEditor);
 	const SA::Line maxLine = wEditor.LineCount();
 	for (SA::Line line = 0; line < maxLine; line++) {
 		const SA::Position lineStart = wEditor.LineStart(line);
@@ -2443,7 +2557,7 @@ void SciTEBase::ConvertIndentation(int tabSize, int useTabs) {
 		const SA::Position indentPos = GetLineIndentPosition(line);
 		constexpr int maxIndentation = 1000;
 		if (indent < maxIndentation) {
-			std::string indentationNow = wEditor.StringOfSpan(SA::Span(lineStart, indentPos));
+			std::string indentationNow = wEditor.StringOfRange(SA::Span(lineStart, indentPos));
 			std::string indentationWanted = CreateIndentation(indent, tabSize, !useTabs);
 			if (indentationNow != indentationWanted) {
 				wEditor.SetTarget(SA::Span(lineStart, indentPos));
@@ -2451,7 +2565,6 @@ void SciTEBase::ConvertIndentation(int tabSize, int useTabs) {
 			}
 		}
 	}
-	wEditor.EndUndoAction();
 }
 
 bool SciTEBase::RangeIsAllWhitespace(SA::Position start, SA::Position end) {
@@ -2471,53 +2584,24 @@ std::vector<std::string> SciTEBase::GetLinePartsInStyle(SA::Line line, const Sty
 	const SA::Position thisLineStart = wEditor.LineStart(line);
 	const SA::Position nextLineStart = wEditor.LineStart(line + 1);
 	for (SA::Position pos = thisLineStart; pos < nextLineStart; pos++) {
-		if (acc.StyleAt(pos) == saw.styleNumber) {
+		if (acc.StyleAt(pos) == saw.Style()) {
 			if (separateCharacters) {
 				// Add one character at a time, even if there is an adjacent character in the same style
-				if (s.length() > 0) {
-					sv.push_back(s);
+				if (!s.empty()) {
+					sv.push_back(std::move(s));
+					s = "";
 				}
-				s = "";
 			}
 			s += acc[pos];
-		} else if (s.length() > 0) {
-			sv.push_back(s);
+		} else if (!s.empty()) {
+			sv.push_back(std::move(s));
 			s = "";
 		}
 	}
-	if (s.length() > 0) {
-		sv.push_back(s);
+	if (!s.empty()) {
+		sv.push_back(std::move(s));
 	}
 	return sv;
-}
-
-static bool includes(const StyleAndWords &symbols, const std::string &value) {
-	if (symbols.words.length() == 0) {
-		return false;
-	} else if (IsAlphabetic(symbols.words[0])) {
-		// Set of symbols separated by spaces
-		const size_t lenVal = value.length();
-		const char *symbol = symbols.words.c_str();
-		while (symbol) {
-			const char *symbolEnd = strchr(symbol, ' ');
-			size_t lenSymbol = strlen(symbol);
-			if (symbolEnd)
-				lenSymbol = symbolEnd - symbol;
-			if (lenSymbol == lenVal) {
-				if (strncmp(symbol, value.c_str(), lenSymbol) == 0) {
-					return true;
-				}
-			}
-			symbol = symbolEnd;
-			if (symbol)
-				symbol++;
-		}
-	} else {
-		// Set of individual characters. Only one character allowed for now
-		const char ch = symbols.words[0];
-		return strchr(value.c_str(), ch) != nullptr;
-	}
-	return false;
 }
 
 IndentationStatus SciTEBase::GetIndentState(SA::Line line) {
@@ -2525,20 +2609,20 @@ IndentationStatus SciTEBase::GetIndentState(SA::Line line) {
 	IndentationStatus indentState = IndentationStatus::none;
 	const std::vector<std::string> controlIndents = GetLinePartsInStyle(line, statementIndent);
 	for (const std::string &sIndent : controlIndents) {
-		if (includes(statementIndent, sIndent))
+		if (statementIndent.Includes(sIndent))
 			indentState = IndentationStatus::keyWordStart;
 	}
 	const std::vector<std::string> controlEnds = GetLinePartsInStyle(line, statementEnd);
 	for (const std::string &sEnd : controlEnds) {
-		if (includes(statementEnd, sEnd))
+		if (statementEnd.Includes(sEnd))
 			indentState = IndentationStatus::none;
 	}
 	// Braces override keywords
 	const std::vector<std::string> controlBlocks = GetLinePartsInStyle(line, blockEnd);
 	for (const std::string &sBlock : controlBlocks) {
-		if (includes(blockEnd, sBlock))
+		if (blockEnd.Includes(sBlock))
 			indentState = IndentationStatus::blockEnd;
-		if (includes(blockStart, sBlock))
+		if (blockStart.Includes(sBlock))
 			indentState = IndentationStatus::blockStart;
 	}
 	return indentState;
@@ -2554,9 +2638,7 @@ int SciTEBase::IndentOfBlock(SA::Line line) {
 	if (statementIndent.IsEmpty() && blockStart.IsEmpty() && blockEnd.IsEmpty())
 		indentState = IndentationStatus::blockStart;	// Don't bother searching backwards
 
-	SA::Line lineLimit = line - statementLookback;
-	if (lineLimit < 0)
-		lineLimit = 0;
+	const SA::Line lineLimit = std::max<SA::Line>(line - statementLookback, 0);
 	while ((backLine >= lineLimit) && (indentState == IndentationStatus::none)) {
 		indentState = GetIndentState(backLine);
 		if (indentState != IndentationStatus::none) {
@@ -2642,7 +2724,7 @@ void SciTEBase::AutomaticIndentation(char ch) {
 		return;
 	}
 
-	if (blockEnd.IsSingleChar() && ch == blockEnd.words[0]) {	// Dedent maybe
+	if (blockEnd.IsCharacter(ch)) {	// Dedent maybe
 		if (!indentClosing) {
 			if (RangeIsAllWhitespace(thisLineStart, selStart - 1)) {
 				SetLineIndentation(curLine, indentBlock - indentSize);
@@ -2650,7 +2732,7 @@ void SciTEBase::AutomaticIndentation(char ch) {
 		}
 	} else if (!blockEnd.IsSingleChar() && (ch == ' ')) {	// Dedent maybe
 		if (!indentClosing && (GetIndentState(curLine) == IndentationStatus::blockEnd)) {}
-	} else if (blockStart.IsSingleChar() && (ch == blockStart.words[0])) {
+	} else if (blockStart.IsCharacter(ch)) {
 		// Dedent maybe if first on line and previous line was starting keyword
 		if (!indentOpening && (GetIndentState(curLine - 1) == IndentationStatus::keyWordStart)) {
 			if (RangeIsAllWhitespace(thisLineStart, selStart - 1)) {
@@ -2661,7 +2743,7 @@ void SciTEBase::AutomaticIndentation(char ch) {
 		if (!indentClosing && !blockEnd.IsSingleChar()) {	// Dedent previous line maybe
 			const std::vector<std::string> controlWords = GetLinePartsInStyle(curLine - 1, blockEnd);
 			if (!controlWords.empty()) {
-				if (includes(blockEnd, controlWords[0])) {
+				if (blockEnd.Includes(controlWords[0])) {
 					// Check if first keyword on line is an ender
 					SetLineIndentation(curLine - 1, IndentOfBlock(curLine - 2) - indentSize);
 					// Recalculate as may have changed previous line
@@ -2684,7 +2766,9 @@ void SciTEBase::CharAdded(int utf32) {
 	const SA::Position selStart = rangeSelection.start;
 	const SA::Position selEnd = rangeSelection.end;
 
-	if (utf32 > 0XFF) { // MBCS, never let it go.
+	constexpr int maxSingleByte = 0xFF;
+
+	if (utf32 > maxSingleByte) { // MBCS, never let it go.
 		if (imeAutoComplete) {
 			if ((selEnd == selStart) && (selStart > 0)) {
 				if (wEditor.CallTipActive()) {
@@ -2755,17 +2839,57 @@ void SciTEBase::CharAdded(int utf32) {
 
 namespace {
 
-void AddProps(std::string &symbols, const PropSetFile &propSet) {
+void AddProps(AutoCompleteWordList &symbols, const PropSetFile &propSet) {
 	const char *key = nullptr;
 	const char *val = nullptr;
-	bool b = propSet.GetFirst(key, val);
-	while (b) {
+	for (bool b = propSet.GetFirst(key, val); b; b = propSet.GetNext(key, val)) {
 		if (IsUpperCase(*key)) {
-			symbols.append(key);
-			symbols.append(") ");
+			symbols.Add(std::string(key) + ")");
 		}
-		b = propSet.GetNext(key, val);
 	}
+}
+
+constexpr int DigitsIn(SA::Line line) noexcept {
+	constexpr SA::Line decimal = 10;
+	int digits = 1;
+	while (line >= decimal) {
+		line /= decimal;
+		++digits;
+	}
+	return digits;
+}
+
+/** Search backward looking for a '<', then return the tag if any
+ * @return The tag name
+ */
+std::string FindOpenXmlTag(std::string_view sel) {
+	std::string strRet;
+
+	if (sel.length() < 3) {
+		// Smallest tag is "<p>" which is 3 characters
+		return strRet;
+	}
+	const char *pBegin = sel.data();
+	const char *pCur = &sel.back();
+
+	pCur--; // Skip past the >
+	while ((pCur > pBegin) && (*pCur != '<')) {
+		if ((*pCur == '>') && (*(pCur - 1) != '-')) {
+			break;
+		}
+		--pCur;
+	}
+
+	if (*pCur == '<') {
+		pCur++;
+		while (strchr(":_-.", *pCur) || IsAlphaNumeric(*pCur)) {
+			strRet += *pCur;
+			pCur++;
+		}
+	}
+
+	// Return the tag name or ""
+	return strRet;
 }
 
 }
@@ -2781,14 +2905,11 @@ void SciTEBase::CharAddedOutput(int ch) {
 		// Potential autocompletion of symbols when $( typed
 		const SA::Position selStart = wOutput.SelectionStart();
 		if ((selStart > 1) && (wOutput.CharacterAt(selStart - 2) == '$')) {
-			std::string symbols;
+			AutoCompleteWordList symbols;
 			AddProps(symbols, props);
 			AddProps(symbols, propsDirectory);
-			StringList symList;
-			symList.Set(symbols.c_str());
-			std::string words = symList.GetNearestWords("", 0, true);
-			if (words.length()) {
-				wOutput.AutoCSetSeparator(' ');
+			if (const std::string words = symbols.Sorted(true); !words.empty()) {
+				wOutput.AutoCSetSeparator('\n');
 				wOutput.AutoCSetMaxHeight(autoCompleteVisibleItemCount);
 				wOutput.AutoCShow(0, words.c_str());
 			}
@@ -2816,83 +2937,40 @@ bool SciTEBase::HandleXml(char ch) {
 	// If the user has turned us off, quit now.
 	// Default is off
 	const std::string value = props.GetExpandedString("xml.auto.close.tags");
-	if ((value.length() == 0) || (value == "0")) {
+	if (value.empty() || (value == "0")) {
 		return false;
 	}
 
 	// Grab the last 512 characters or so
+	constexpr size_t maxTagCheck = 512;
 	const SA::Position nCaret = wEditor.CurrentPos();
-	SA::Position nMin = nCaret - 512;
-	if (nMin < 0) {
-		nMin = 0;
-	}
+	const SA::Position nMin = std::max<SA::Position>(nCaret - maxTagCheck, 0);
 
 	if (nCaret - nMin < 3) {
 		return false; // Smallest tag is 3 characters ex. <p>
 	}
-	std::string sel = wEditor.StringOfSpan(SA::Span(nMin, nCaret));
+	const std::string sel = wEditor.StringOfRange(SA::Span(nMin, nCaret));
 
-	if (sel[nCaret - nMin - 2] == '/') {
+	if (sel.ends_with("/>")) {
 		// User typed something like "<br/>"
 		return false;
 	}
 
-	if (sel[nCaret - nMin - 2] == '-') {
+	if (sel.ends_with("->")) {
 		// User typed something like "<a $this->"
 		return false;
 	}
 
-	std::string strFound = FindOpenXmlTag(sel.c_str(), nCaret - nMin);
-
-	if (strFound.length() > 0) {
-		wEditor.BeginUndoAction();
-		std::string toInsert = "</";
-		toInsert += strFound;
-		toInsert += ">";
-		wEditor.ReplaceSel(toInsert.c_str());
-		SetSelection(nCaret, nCaret);
-		wEditor.EndUndoAction();
-		return true;
+	const std::string strFound = FindOpenXmlTag(sel);
+	if (strFound.empty()) {
+		return false;
 	}
 
-	return false;
-}
-
-/** Search backward through nSize bytes looking for a '<', then return the tag if any
- * @return The tag name
- */
-std::string SciTEBase::FindOpenXmlTag(const char sel[], SA::Position nSize) {
-	std::string strRet;
-
-	if (nSize < 3) {
-		// Smallest tag is "<p>" which is 3 characters
-		return strRet;
-	}
-	const char *pBegin = &sel[0];
-	const char *pCur = &sel[nSize - 1];
-
-	pCur--; // Skip past the >
-	while (pCur > pBegin) {
-		if (*pCur == '<') {
-			break;
-		} else if (*pCur == '>') {
-			if (*(pCur - 1) != '-') {
-				break;
-			}
-		}
-		--pCur;
-	}
-
-	if (*pCur == '<') {
-		pCur++;
-		while (strchr(":_-.", *pCur) || IsAlphaNumeric(*pCur)) {
-			strRet += *pCur;
-			pCur++;
-		}
-	}
-
-	// Return the tag name or ""
-	return strRet;
+	UndoBlock ub(wEditor);
+	const std::string toInsert = "</" + strFound + ">";
+	wEditor.ReplaceSel(toInsert.c_str());
+	SetSelection(nCaret, nCaret);
+	return true;
 }
 
 void SciTEBase::GoMatchingBrace(bool select) {
@@ -2957,7 +3035,7 @@ void SciTEBase::GoMatchingPreprocCond(int direction, bool select) {
 void SciTEBase::AddCommand(std::string_view cmd, std::string_view dir, JobSubsystem jobType, std::string_view input, int flags) {
 	// If no explicit directory, use the directory of the current file
 	FilePath directoryRun;
-	if (dir.length()) {
+	if (!dir.empty()) {
 		FilePath directoryExplicit(GUI::StringFromUTF8(dir));
 		if (directoryExplicit.IsAbsolute()) {
 			directoryRun = directoryExplicit;
@@ -2968,11 +3046,27 @@ void SciTEBase::AddCommand(std::string_view cmd, std::string_view dir, JobSubsys
 	} else {
 		directoryRun = filePath.Directory();
 	}
+	if (jobType == JobSubsystem::cli || jobType == JobSubsystem::shell) {
+		const std::string unsafeCharacters = propsUser.GetString("unsafe.path.characters");
+		if (!unsafeCharacters.empty()) {
+			const std::string uPath = filePath.AsUTF8();
+			const size_t unsafePos = uPath.find_first_of(unsafeCharacters);
+			if (unsafePos != std::string::npos) {
+				// Handle unsafe path
+				GUI::gui_string msg = LocaliseMessage(
+					"Can't run command with unsafe characters in path '^0'\nunsafe.path.characters '^1'.",
+					filePath.AsText(), GUI::StringFromUTF8(unsafeCharacters));
+				WindowMessageBox(wSciTE, msg);
+				return;
+			}
+		}
+	}
 	jobQueue.AddCommand(cmd, directoryRun, jobType, input, flags);
 }
 
 int ControlIDOfCommand(unsigned long wParam) noexcept {
-	return wParam & 0xffff;
+	constexpr unsigned long lowMask = 0xffff;
+	return wParam & lowMask;
 }
 
 void WindowSetFocus(GUI::ScintillaWindow &w) {
@@ -2986,25 +3080,12 @@ void SciTEBase::SetFoldWidth() {
 void SciTEBase::SetLineNumberWidth() {
 	if (lineNumbers) {
 		int lineNumWidth = lineNumbersWidth;
-
 		if (lineNumbersExpand) {
 			// The margin size will be expanded if the current buffer's maximum
 			// line number would overflow the margin.
-
-			SA::Line lineCount = wEditor.LineCount();
-
-			lineNumWidth = 1;
-			while (lineCount >= 10) {
-				lineCount /= 10;
-				++lineNumWidth;
-			}
-
-			if (lineNumWidth < lineNumbersWidth) {
-				lineNumWidth = lineNumbersWidth;
-			}
+			lineNumWidth = std::max(DigitsIn(wEditor.LineCount()), lineNumbersWidth);
 		}
-		if (lineNumWidth < 0)
-			lineNumWidth = 0;
+		lineNumWidth = std::max(0, lineNumWidth);	// No negative width
 		// The 4 here allows for spacing: 1 pixel on left and 3 on right.
 		std::string nNines(lineNumWidth, '9');
 		const int pixelWidth = 4 + wEditor.TextWidth(
@@ -3035,7 +3116,7 @@ void SciTEBase::MenuCommand(int cmdID, int source) {
 		// when doing the opening. Must be done there as user
 		// may decide to open multiple files so do not know yet
 		// how much room needed.
-		OpenDialog(filePath.Directory(), GUI::StringFromUTF8(props.GetExpandedString("open.filter")).c_str());
+		OpenDialog(filePath.Directory(), GUI::StringFromUTF8(props.GetExpandedString("open.filter")));
 		WindowSetFocus(wEditor);
 		break;
 	case IDM_OPENSELECTED:
@@ -3208,6 +3289,9 @@ void SciTEBase::MenuCommand(int cmdID, int source) {
 			PaneFocused().CharLeft();
 			PaneFocused().LineDown();
 		}
+		break;
+	case IDM_DROPSELECTION:
+		DropSelectionAt(PaneFocused(), contextSelection);
 		break;
 	case IDM_CLEAR:
 		PaneSource(source).Clear();
@@ -3562,7 +3646,7 @@ void SciTEBase::MenuCommand(int cmdID, int source) {
 					std::string buildcmd = props.GetNewExpandString("command.go.needs.", FileNameExt().AsUTF8());
 					AddCommand(buildcmd, "",
 						   SubsystemType("command.go.needs.subsystem."));
-					if (buildcmd.length() > 0) {
+					if (!buildcmd.empty()) {
 						jobQueue.isBuilding = true;
 						flags |= jobForceQueue;
 					}
@@ -3707,7 +3791,7 @@ void SciTEBase::MenuCommand(int cmdID, int source) {
 			ImportMenu(cmdID - importCmdID);
 		} else if (cmdID >= IDM_TOOLS && cmdID < IDM_TOOLS + toolMax) {
 			ToolsMenu(cmdID - IDM_TOOLS);
-		} else if (cmdID >= IDM_LANGUAGE && cmdID < IDM_LANGUAGE + 100) {
+		} else if (cmdID >= IDM_LANGUAGE && cmdID < IDM_LANGUAGE + maxLanguages) {
 			SetOverrideLanguage(cmdID - IDM_LANGUAGE);
 		} else if (cmdID >= SCI_START) {
 			PaneFocused().Call(static_cast<SA::Message>(cmdID));
@@ -3881,13 +3965,13 @@ void SciTEBase::NewLineInOutput() {
 		line--;
 		while (line >= 0) {
 			cmd = GetLine(wOutput, line);
-			if (StartsWith(cmd, ">") && !StartsWith(cmd, ">Exit")) {
+			if (cmd.starts_with(">") && !cmd.starts_with(">Exit")) {
 				cmd = cmd.substr(1);
 				break;
 			}
 			line--;
 		}
-	} else if (StartsWith(cmd, ">")) {
+	} else if (cmd.starts_with(">")) {
 		cmd = cmd.substr(1);
 	}
 	returnOutputToCommand = false;
@@ -3897,25 +3981,28 @@ void SciTEBase::NewLineInOutput() {
 
 void SciTEBase::UpdateUI(const SCNotification *notification) {
 	const bool handled = extender && extender->OnUpdateUI();
+	const bool fromEditPane = notification->nmhdr.idFrom == IDM_SRCWIN;
 	if (!handled) {
-		BraceMatch(notification->nmhdr.idFrom == IDM_SRCWIN);
-		if (notification->nmhdr.idFrom == IDM_SRCWIN) {
+		BraceMatch(fromEditPane);
+		if (fromEditPane) {
 			UpdateStatusBar(false);
 		}
 		CheckMenusClipboard();
 	}
+	const SA::Update updated = static_cast<SA::Update>(notification->updated);
+	if (fromEditPane && FlagIsSet(updated, SA::Update::LineCount) && lineNumbers && lineNumbersExpand) {
+		SetLineNumberWidth();
+	}
 	if (CurrentBuffer()->findMarks == Buffer::FindMarks::modified) {
 		RemoveFindMarks();
 	}
-	const SA::Update updated = static_cast<SA::Update>(notification->updated);
-	if (FlagIsSet(updated, SA::Update::Selection) || FlagIsSet(updated, SA::Update::Content)) {
-		if ((notification->nmhdr.idFrom == IDM_SRCWIN) == (pwFocussed == &wEditor)) {
+	if (FlagIsSet(updated, SA::Update::Selection) || FlagIsSet(updated, SA::Update::Text)) {
+		if (fromEditPane == (pwFocussed == &wEditor)) {
 			// Only highlight focused pane.
 			if (FlagIsSet(updated, SA::Update::Selection)) {
 				currentWordHighlight.statesOfDelay = CurrentWordHighlight::StatesOfDelay::noDelay; // Selection has just been updated, so delay is disabled.
-				currentWordHighlight.textHasChanged = false;
 				HighlightCurrentWord(true);
-			} else if (currentWordHighlight.textHasChanged) {
+			} else { // SA::Update::Text
 				HighlightCurrentWord(false);
 			}
 		}
@@ -3958,18 +4045,11 @@ void SciTEBase::Modified(const SCNotification *notification) {
 		// notifications may fire, but we will end up here in the end
 		CheckCanUndoRedo();
 	} else if (textWasModified) {
-		if ((notification->nmhdr.idFrom == IDM_SRCWIN) == (pwFocussed == &wEditor)) {
-			currentWordHighlight.textHasChanged = true;
-		}
 		// This will be called a lot, and usually means "typing".
 		SetCanUndoRedo(true, false);
 		if (CurrentBuffer()->findMarks == Buffer::FindMarks::marked) {
 			CurrentBuffer()->findMarks = Buffer::FindMarks::modified;
 		}
-	}
-
-	if (notification->linesAdded && lineNumbers && lineNumbersExpand) {
-		SetLineNumberWidth();
 	}
 
 	if (FlagIsSet(modificationType, SA::ModificationFlags::ChangeFold)) {
@@ -4132,7 +4212,7 @@ void SciTEBase::Notify(SCNotification *notification) {
 			std::string message =
 				RangeExtendAndGrab(wEditor,
 						   range, &SciTEBase::iswordcharforsel);
-			if (message.length()) {
+			if (!message.empty()) {
 				extender->OnDwellStart(range.start, message.c_str());
 			}
 		}
@@ -4146,6 +4226,7 @@ void SciTEBase::Notify(SCNotification *notification) {
 
 	case SA::Notification::Zoom:
 		SetLineNumberWidth();
+		UpdateStatusBar(false);
 		break;
 
 	case SA::Notification::ModifyAttemptRO:
@@ -4193,13 +4274,13 @@ void SciTEBase::CheckMenus() {
 	CheckAMenuItem(IDM_TOGGLEPARAMETERS, ParametersOpen());
 	CheckAMenuItem(IDM_MONOFONT, CurrentBuffer()->useMonoFont);
 	EnableAMenuItem(IDM_COMPILE, !jobQueue.IsExecuting() &&
-			props.GetWild("command.compile.", FileNameExt().AsUTF8()).size() != 0);
+			!props.GetWild("command.compile.", FileNameExt().AsUTF8()).empty());
 	EnableAMenuItem(IDM_BUILD, !jobQueue.IsExecuting() &&
-			props.GetWild("command.build.", FileNameExt().AsUTF8()).size() != 0);
+			!props.GetWild("command.build.", FileNameExt().AsUTF8()).empty());
 	EnableAMenuItem(IDM_CLEAN, !jobQueue.IsExecuting() &&
-			props.GetWild("command.clean.", FileNameExt().AsUTF8()).size() != 0);
+			!props.GetWild("command.clean.", FileNameExt().AsUTF8()).empty());
 	EnableAMenuItem(IDM_GO, !jobQueue.IsExecuting() &&
-			props.GetWild("command.go.", FileNameExt().AsUTF8()).size() != 0);
+			!props.GetWild("command.go.", FileNameExt().AsUTF8()).empty());
 	EnableAMenuItem(IDM_OPENDIRECTORYPROPERTIES, props.GetInt("properties.directory.enable") != 0);
 	for (int toolItem = 0; toolItem < toolMax; toolItem++)
 		EnableAMenuItem(IDM_TOOLS + toolItem, ToolIsImmediate(toolItem) || !jobQueue.IsExecuting());
@@ -4215,9 +4296,12 @@ void SciTEBase::CheckMenus() {
 	EnableAMenuItem(IDM_MACROSTOPRECORD, recording);
 }
 
-void SciTEBase::ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::Window wCmd) {
+void SciTEBase::ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::Point ptClient, const GUI::Window &wCmd) {
 	const SA::Position currentPos = wSource.CurrentPos();
 	const SA::Position anchor = wSource.Anchor();
+	contextSelection = wSource.SelectionFromPoint(ptClient.x, ptClient.y);
+	const bool isStreamSelection = wSource.SelectionMode() == SA::SelectionMode::Stream;
+	const bool allowDrop = isStreamSelection && (contextSelection >= 0);
 	popup.CreatePopUp();
 	const bool writable = !wSource.ReadOnly();
 	AddToPopUp("Undo", IDM_UNDO, writable && wSource.CanUndo());
@@ -4229,6 +4313,7 @@ void SciTEBase::ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::W
 	AddToPopUp("Delete", IDM_CLEAR, writable && currentPos != anchor);
 	AddToPopUp("");
 	AddToPopUp("Select All", IDM_SELECTALL);
+	AddToPopUp("Drop Selection", IDM_DROPSELECTION, allowDrop);
 	AddToPopUp("");
 	if (wSource.GetID() == wOutput.GetID()) {
 		AddToPopUp("Hide", IDM_TOGGLEOUTPUT, true);
@@ -4236,7 +4321,7 @@ void SciTEBase::ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::W
 		AddToPopUp("Close", IDM_CLOSE, true);
 	}
 	std::string userContextMenu = props.GetNewExpandString("user.context.menu");
-	std::replace(userContextMenu.begin(), userContextMenu.end(), '|', '\0');
+	std::ranges::replace(userContextMenu, '|', '\0');
 	const char *userContextItem = userContextMenu.c_str();
 	const char *endDefinition = userContextItem + userContextMenu.length();
 	while (userContextItem < endDefinition) {
@@ -4254,17 +4339,17 @@ void SciTEBase::ContextMenu(GUI::ScintillaWindow &wSource, GUI::Point pt, GUI::W
 /**
  * Ensure that a splitter bar position is inside the main window.
  */
-int SciTEBase::NormaliseSplit(int splitPos) {
+int SciTEBase::NormaliseSplit(int splitPos) noexcept {
 	const GUI::Rectangle rcClient = GetClientRectangle();
 	const int w = rcClient.Width();
 	const int h = rcClient.Height();
-	if (splitPos < 20)
+	if (splitPos < minimumSplit)
 		splitPos = 0;
 	if (splitVertical) {
-		if (splitPos > w - heightBar - 20)
+		if (splitPos > w - heightBar - minimumSplit)
 			splitPos = w - heightBar;
 	} else {
-		if (splitPos > h - heightBar - 20)
+		if (splitPos > h - heightBar - minimumSplit)
 			splitPos = h - heightBar;
 	}
 	return splitPos;
@@ -4287,7 +4372,7 @@ void SciTEBase::MoveSplit(GUI::Point ptNewDrag) {
 void SciTEBase::TimerStart(int /* mask */) {
 }
 
-void SciTEBase::TimerEnd(int /* mask */) {
+void SciTEBase::TimerEnd(int /* mask */) noexcept {
 }
 
 void SciTEBase::OnTimer() {
@@ -4339,54 +4424,62 @@ void SciTEBase::UIAvailable() {
 	}
 }
 
+namespace {
+
+constexpr bool IsNameCharacter(GUI::gui_char ch) {
+	return ch == '.' || IsAlphabetic(ch);
+}
+
 /**
  * Find the character following a name which is made up of characters from
  * the set [a-zA-Z.]
  */
-static GUI::gui_char AfterName(const GUI::gui_char *s) noexcept {
-	while (*s && ((*s == '.') ||
-			(*s >= 'a' && *s <= 'z') ||
-			(*s >= 'A' && *s <= 'Z')))
-		s++;
-	return *s;
+constexpr GUI::gui_char AfterName(GUI::gui_string_view s) noexcept {
+	while (!s.empty() && IsNameCharacter(s.front())) {
+		s.remove_prefix(1);
+	}
+	return s.empty() ? 0 : s.front();
 }
 
-void SciTEBase::PerformOne(char *action) {
-	const size_t len = UnSlash(action);
-	char *arg = strchr(action, ':');
-	if (arg) {
-		arg++;
-		if (isprefix(action, "askfilename:")) {
+}
+
+void SciTEBase::PerformOne(std::string_view action) {
+	const size_t colon = action.find(':');
+	if (colon != std::string::npos) {
+		const std::string_view cmd = action.substr(0, colon);
+		const std::string argument = UnSlashString(action.substr(colon+1));
+		const char *arg = argument.c_str();
+		if (cmd == "askfilename") {
 			extender->OnMacro("filename", filePath.AsUTF8().c_str());
-		} else if (isprefix(action, "askproperty:")) {
+		} else if (cmd == "askproperty") {
 			PropertyToDirector(arg);
-		} else if (isprefix(action, "close:")) {
+		} else if (cmd == "close") {
 			Close();
 			WindowSetFocus(wEditor);
-		} else if (isprefix(action, "currentmacro:")) {
+		} else if (cmd == "currentmacro") {
 			currentMacro = arg;
-		} else if (isprefix(action, "cwd:")) {
+		} else if (cmd == "cwd") {
 			FilePath dirTarget(GUI::StringFromUTF8(arg));
 			if (!dirTarget.SetWorkingDirectory()) {
-				GUI::gui_string msg = LocaliseMessage("Invalid directory '^0'.", dirTarget.AsInternal());
+				GUI::gui_string msg = LocaliseMessage("Invalid directory '^0'.", dirTarget.AsText());
 				WindowMessageBox(wSciTE, msg);
 			}
-		} else if (isprefix(action, "enumproperties:")) {
+		} else if (cmd == "enumproperties") {
 			EnumProperties(arg);
-		} else if (isprefix(action, "exportashtml:")) {
+		} else if (cmd == "exportashtml") {
 			SaveToHTML(GUI::StringFromUTF8(arg));
-		} else if (isprefix(action, "exportasrtf:")) {
+		} else if (cmd == "exportasrtf") {
 			SaveToRTF(GUI::StringFromUTF8(arg));
-		} else if (isprefix(action, "exportaspdf:")) {
+		} else if (cmd == "exportaspdf") {
 			SaveToPDF(GUI::StringFromUTF8(arg));
-		} else if (isprefix(action, "exportaslatex:")) {
+		} else if (cmd == "exportaslatex") {
 			SaveToTEX(GUI::StringFromUTF8(arg));
-		} else if (isprefix(action, "exportasxml:")) {
+		} else if (cmd == "exportasxml") {
 			SaveToXML(GUI::StringFromUTF8(arg));
-		} else if (isprefix(action, "find:") && wEditor.Created()) {
+		} else if (cmd == "find" && wEditor.Created()) {
 			findWhat = arg;
 			FindNext(false, false);
-		} else if (isprefix(action, "goto:") && wEditor.Created()) {
+		} else if (cmd == "goto" && wEditor.Created()) {
 			const SA::Line line = IntegerFromText(arg) - 1;
 			GotoLineEnsureVisible(line);
 			// jump to column if given and greater than 0
@@ -4401,67 +4494,71 @@ void SciTEBase::PerformOne(char *action) {
 					wEditor.SetSel(wordStart, wordEnd);
 				}
 			}
-		} else if (isprefix(action, "insert:") && wEditor.Created()) {
+		} else if (cmd == "insert" && wEditor.Created()) {
 			wEditor.ReplaceSel(arg);
-		} else if (isprefix(action, "loadsession:")) {
+		} else if (cmd == "loadsession") {
 			if (*arg) {
 				LoadSessionFile(GUI::StringFromUTF8(arg).c_str());
 				RestoreSession();
 			}
-		} else if (isprefix(action, "macrocommand:")) {
+		} else if (cmd == "macrocommand") {
 			ExecuteMacroCommand(arg);
-		} else if (isprefix(action, "macroenable:")) {
+		} else if (cmd == "macroenable") {
 			macrosEnabled = atoi(arg);
 			SetToolsMenu();
-		} else if (isprefix(action, "macrolist:")) {
+		} else if (cmd == "macrolist") {
 			StartMacroList(arg);
-		} else if (isprefix(action, "menucommand:")) {
+		} else if (cmd == "menucommand") {
 			MenuCommand(atoi(arg));
-		} else if (isprefix(action, "open:")) {
-			Open(GUI::StringFromUTF8(arg), ofSynchronous);
-		} else if (isprefix(action, "output:") && wOutput.Created()) {
+		} else if (cmd == "open") {
+			Open(GUI::StringFromUTF8(argument), ofSynchronous);
+		} else if (cmd == "output" && wOutput.Created()) {
 			wOutput.ReplaceSel(arg);
-		} else if (isprefix(action, "property:")) {
+		} else if (cmd == "property") {
 			PropertyFromDirector(arg);
-		} else if (isprefix(action, "reloadproperties:")) {
+		} else if (cmd == "reloadproperties") {
 			ReloadProperties();
-		} else if (isprefix(action, "quit:")) {
+		} else if (cmd == "quit") {
 			QuitProgram();
-		} else if (isprefix(action, "replaceall:") && wEditor.Created()) {
-			if (len > strlen(action)) {
-				const char *arg2 = arg + strlen(arg) + 1;
-				findWhat = arg;
-				replaceWhat = arg2;
+		} else if (cmd == "replaceall" && wEditor.Created()) {
+			const size_t nulPos = argument.find('\0');
+			if (nulPos != std::string::npos) {
+				findWhat = argument.substr(0,nulPos);
+				replaceWhat = argument.substr(nulPos+1);
 				ReplaceAll(false);
 			}
-		} else if (isprefix(action, "saveas:")) {
+		} else if (cmd == "saveas") {
 			if (*arg) {
 				SaveAs(GUI::StringFromUTF8(arg).c_str(), true);
 			} else {
 				SaveAsDialog();
 			}
-		} else if (isprefix(action, "savesession:")) {
+		} else if (cmd == "savesession") {
 			if (*arg) {
 				SaveSessionFile(GUI::StringFromUTF8(arg).c_str());
 			}
-		} else if (isprefix(action, "setdefaultcwd:")) {
+		} else if (cmd == "setdefaultcwd") {
 			// This sets cwd to a value that should stay valid: either SciTE_HOME or the
 			// SciTE installation directory or directory of SciTE executable.
 			GetDefaultDirectory().SetWorkingDirectory();
-		} else if (isprefix(action, "extender:")) {
+		} else if (cmd == "extender") {
 			extender->OnExecute(arg);
-		} else if (isprefix(action, "focus:")) {
+		} else if (cmd == "focus") {
 			ActivateWindow(arg);
 		}
 	}
 }
 
-static constexpr bool IsSwitchCharacter(GUI::gui_char ch) noexcept {
+namespace {
+
+constexpr bool IsSwitchCharacter(GUI::gui_char ch) noexcept {
 #if defined(__unix__) || defined(__APPLE__)
 	return ch == '-';
 #else
 	return (ch == '-') || (ch == '/');
 #endif
+}
+
 }
 
 // Called by SciTEBase::PerformOne when action="enumproperties:"
@@ -4512,7 +4609,7 @@ void SciTEBase::PropertyFromDirector(const char *arg) {
 	props.SetLine(arg, false);
 }
 
-void SciTEBase::PropertyToDirector(const char *arg) {
+void SciTEBase::PropertyToDirector(std::string_view arg) {
 	if (!extender)
 		return;
 	SelectionIntoProperties();
@@ -4607,7 +4704,9 @@ SciTE received a macro command from director : execute it.
 If command needs answer (SCI_GETTEXTLENGTH ...) : give answer to director
 */
 
-static uintptr_t ReadNum(const char *&t) noexcept {
+namespace {
+
+uintptr_t ReadNum(const char *&t) noexcept {
 	assert(t);
 	const char *argend = strchr(t, ';');	// find ';'
 	uintptr_t v = 0;
@@ -4615,6 +4714,8 @@ static uintptr_t ReadNum(const char *&t) noexcept {
 		v = IntegerFromText(t);					// read value
 	t = (argend) ? (argend + 1) : nullptr;	// update pointer
 	return v;						// return value
+}
+
 }
 
 void SciTEBase::ExecuteMacroCommand(const char *command) {
@@ -4719,58 +4820,54 @@ void SciTEBase::ExecuteMacroCommand(const char *command) {
  * to be evaluated before creating the UI.
  * Call twice, first with phase=0, then with phase=1 after creating UI.
  */
-bool SciTEBase::ProcessCommandLine(const GUI::gui_string &args, int phase) {
+
+bool SciTEBase::ProcessCommandLine(const std::vector<GUI::gui_string> &args, int phase) {
 	bool performPrint = false;
 	bool evaluate = phase == 0;
-	std::vector<GUI::gui_string> wlArgs = ListFromString(args);
-	// Convert args to vector
-	for (size_t i = 0; i < wlArgs.size(); i++) {
-		const GUI::gui_char *arg = wlArgs[i].c_str();
-		if (IsSwitchCharacter(arg[0])) {
-			arg++;
-			if (arg[0] == '\0' || (arg[0] == '-' && arg[1] == '\0')) {
+	for (size_t i = 0; i < args.size(); i++) {
+		GUI::gui_string_view arg = args[i];
+		if (!arg.empty() && IsSwitchCharacter(arg[0])) {
+			arg.remove_prefix(1);
+			if (arg.empty() || arg == GUI_TEXT("-")) {
 				if (phase == 1) {
-					OpenFromStdin(arg[0] == '-');
+					OpenFromStdin(!arg.empty());
 				}
-			} else if (arg[0] == '@') {
+			} else if (arg.starts_with(GUI_TEXT("@"))) {
 				if (phase == 1) {
 					OpenFilesFromStdin();
 				}
-			} else if ((arg[0] == 'p' || arg[0] == 'P') && (arg[1] == 0)) {
+			} else if (arg == GUI_TEXT("p") || arg == GUI_TEXT("P")) {
 				performPrint = true;
-			} else if (GUI::gui_string(arg) == GUI_TEXT("grep") && (wlArgs.size() - i >= 5) && (wlArgs[i+1].size() >= 4)) {
+			} else if (arg == GUI_TEXT("grep") && (args.size() - i >= 5) && (args[i+1].size() >= 4)) {
 				// in form -grep [w~][c~][d~][b~] "<file-patterns>" "<excluded-patterns>" "<search-string>"
 				GrepFlags gf = GrepFlags::stdOut;
-				if (wlArgs[i+1][0] == 'w')
+				if (args[i+1][0] == 'w')
 					gf = gf | GrepFlags::wholeWord;
-				if (wlArgs[i+1][1] == 'c')
+				if (args[i+1][1] == 'c')
 					gf = gf | GrepFlags::matchCase;
-				if (wlArgs[i+1][2] == 'd')
+				if (args[i+1][2] == 'd')
 					gf = gf | GrepFlags::dot;
-				if (wlArgs[i+1][3] == 'b')
+				if (args[i+1][3] == 'b')
 					gf = gf | GrepFlags::binary;
-				std::string sSearch = GUI::UTF8FromString(wlArgs[i+4]);
+				std::string sSearch = GUI::UTF8FromString(args[i+4]);
 				std::string unquoted = UnSlashString(sSearch);
 				SA::Position originalEnd = 0;
-				InternalGrep(gf, FilePath::GetWorkingDirectory(), wlArgs[i+2], wlArgs[i+3], unquoted, originalEnd);
+				InternalGrep(gf, FilePath::GetWorkingDirectory(), args[i+2], args[i+3], unquoted, originalEnd);
 				exit(0);
 			} else {
 				if (AfterName(arg) == ':') {
-					if (StartsWith(arg, GUI_TEXT("open:")) || StartsWith(arg, GUI_TEXT("loadsession:"))) {
+					if (arg.starts_with(GUI_TEXT("open:")) || arg.starts_with(GUI_TEXT("loadsession:"))) {
 						if (phase == 0)
 							return performPrint;
-						else
-							evaluate = true;
+						evaluate = true;
 					}
 					if (evaluate) {
 						const std::string sArg = GUI::UTF8FromString(arg);
-						std::vector<char> vcArg(sArg.size() + 1);
-						std::copy(sArg.begin(), sArg.end(), vcArg.begin());
-						PerformOne(&vcArg[0]);
+						PerformOne(sArg);
 					}
 				} else {
 					if (evaluate) {
-						props.ReadLine(GUI::UTF8FromString(arg).c_str(), PropSetFile::ReadLineState::active,
+						props.ReadLine(GUI::UTF8FromString(arg), PropSetFile::ReadLineState::active,
 							       FilePath::GetWorkingDirectory(), filter, nullptr, 0);
 					}
 				}
@@ -4778,17 +4875,18 @@ bool SciTEBase::ProcessCommandLine(const GUI::gui_string &args, int phase) {
 		} else {	// Not a switch: it is a file name
 			if (phase == 0)
 				return performPrint;
-			else
-				evaluate = true;
+			evaluate = true;
 
 			if (!buffers.initialised) {
 				InitialiseBuffers();
 				if (props.GetInt("save.recent"))
 					RestoreRecentMenu();
+				if (props.GetInt("load.session.always") && props.GetInt("buffers") && props.GetInt("save.session") && props.GetInt("check.if.already.open"))
+					RestoreSession();
 			}
 
-			if (!PreOpenCheck(arg))
-				Open(arg, static_cast<OpenFlags>(ofQuiet|ofSynchronous));
+			if (!PreOpenCheck(args[i]))
+				Open(args[i], static_cast<OpenFlags>(ofQuiet|ofSynchronous));
 		}
 	}
 	if (phase == 1) {
@@ -4813,14 +4911,12 @@ bool SciTEBase::ProcessCommandLine(const GUI::gui_string &args, int phase) {
 intptr_t SciTEBase::Send(Pane p, SA::Message msg, uintptr_t wParam, intptr_t lParam) {
 	if (p == paneEditor)
 		return wEditor.Call(msg, wParam, lParam);
-	else
-		return wOutput.Call(msg, wParam, lParam);
+	return wOutput.Call(msg, wParam, lParam);
 }
 std::string SciTEBase::Range(Pane p, SA::Span range) {
 	if (p == paneEditor)
-		return wEditor.StringOfSpan(range);
-	else
-		return wOutput.StringOfSpan(range);
+		return wEditor.StringOfRange(range);
+	return wOutput.StringOfRange(range);
 }
 void SciTEBase::Remove(Pane p, SA::Position start, SA::Position end) {
 	if (p == paneEditor) {
@@ -4843,10 +4939,18 @@ void SciTEBase::Trace(const char *s) {
 }
 
 std::string SciTEBase::Property(const char *key) {
-	return props.GetExpandedString(key);
+	// Provides access to properties for extensions only.
+	const std::string_view keyView(key);
+	if (keyView == "ext.lua.startup.script") {
+		if (!propsUser.GetInt("allow.local.script")) {
+			return propsUser.GetExpandedString(keyView);
+		}
+	}
+	return props.GetExpandedString(keyView);
 }
 
 void SciTEBase::SetProperty(const char *key, const char *val) {
+	// Provides setting of properties for extensions only.
 	const std::string value = props.GetExpandedString(key);
 	if (value != val) {
 		props.Set(key, val);
@@ -4859,7 +4963,7 @@ void SciTEBase::UnsetProperty(const char *key) {
 	needReadProperties = true;
 }
 
-uintptr_t SciTEBase::GetInstance() {
+uintptr_t SciTEBase::GetInstance() noexcept {
 	return 0;
 }
 
@@ -4869,7 +4973,7 @@ void SciTEBase::ShutDown() {
 
 void SciTEBase::Perform(const char *actionList) {
 	std::vector<char> vActions(actionList, actionList + strlen(actionList) + 1);
-	char *actions = &vActions[0];
+	char *actions = vActions.data();
 	char *nextAct;
 	while ((nextAct = strchr(actions, '\n')) != nullptr) {
 		*nextAct = '\0';
@@ -4886,8 +4990,7 @@ void SciTEBase::DoMenuCommand(int cmdID) {
 SA::ScintillaCall &SciTEBase::PaneCaller(Pane p) noexcept {
 	if (p == paneEditor)
 		return wEditor;
-	else
-		return wOutput;
+	return wOutput;
 }
 
 void SciTEBase::SetFindInFilesOptions() {

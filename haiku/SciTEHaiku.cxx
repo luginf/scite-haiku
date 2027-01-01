@@ -53,6 +53,8 @@
 #include <StringView.h>
 #include <View.h>
 #include <Window.h>
+#include <Button.h>
+#include <LayoutBuilder.h>
 
 #include "ILexer.h"
 #include "ILoader.h"
@@ -81,6 +83,7 @@
 #include "JobQueue.h"
 #include "Cookie.h"
 #include "Worker.h"
+#include "Utf8_16.h"
 #include "FileWorker.h"
 #include "MatchMarker.h"
 #include "Searcher.h"
@@ -148,12 +151,12 @@ std::string ExecutablePath() {
 
 }
 
-long SciTEKeys::ParseKeyCode(const char *mnemonic) {
+long SciTEKeys::ParseKeyCode(std::string_view mnemonic) {
 	int modsInKey = 0;
 	int keyval = -1;
 
-	if (mnemonic && *mnemonic) {
-		std::string sKey = mnemonic;
+	if (!mnemonic.empty()) {
+		std::string sKey(mnemonic);
 
 		if (RemoveStringOnce(sKey, "Ctrl+"))
 			modsInKey |= modCtrl;
@@ -320,7 +323,7 @@ protected:
 	void RemoveAllTabs() override;
 	void WarnUser(int) override;
 	void GetWindowPosition(int *left, int *top, int *width, int *height, int *maximize) override;
-	bool OpenDialog(const FilePath &directory, const GUI::gui_char *filesFilter) override;
+	bool OpenDialog(const FilePath &directory, const GUI::gui_string &filesFilter) override;
 	bool SaveAsDialog() override;
 	void SaveACopy() override;
 	void SaveAsHTML() override;
@@ -339,10 +342,10 @@ protected:
 	void FindMessageBox(const std::string &msg, const std::string *findItem = nullptr) override;
 	void FindIncrement() override;
 	void Filter() override;
-	bool FilterShowing() override;
+	bool FilterShowing() noexcept override;
 	void FindInFiles() override;
 	void Replace() override;
-	void DestroyFindReplace() override;
+	void DestroyFindReplace() noexcept override;
 	void GoLineDialog() override;
 	void AbbrevDialog() override;
 	void TabSizeDialog() override;
@@ -365,7 +368,7 @@ protected:
 	void SizeSubWindows() override;
 	void SetMenuItem(int menuNumber, int position, int itemID,
 			 const GUI::gui_char *text, const GUI::gui_char *mnemonic = nullptr) override;
-	void DestroyMenuItem(int menuNumber, int itemID) override;
+	void DestroyMenuItem(int menuNumber, int itemID) noexcept override;
 	void CheckAMenuItem(int wIDCheckItem, bool val) override;
 	void EnableAMenuItem(int wIDCheckItem, bool val) override;
 	void CheckMenus() override;
@@ -373,7 +376,7 @@ protected:
 	void ReadPropertiesInitial() override;
 	void ReadProperties() override;
 	void TimerStart(int mask) override;
-	void TimerEnd(int mask) override;
+	void TimerEnd(int mask) noexcept override;
 	void SetIdler(bool on) override;
 	void PostOnMainThread(int cmd, Worker *pWorker) override;
 
@@ -412,9 +415,9 @@ public:
 	SciTEHaiku(const SciTEHaiku &) = delete;
 	SciTEHaiku &operator=(const SciTEHaiku &) = delete;
 
-	void Grep(const GUI::gui_string &args);
+	void Grep(const std::vector<GUI::gui_string> &args);
 	void CreateUI();
-	void Start(const GUI::gui_string &args);
+	void Start(const std::vector<GUI::gui_string> &args);
 	BWindow *Window() const noexcept {
 		return window;
 	}
@@ -576,7 +579,7 @@ SciTEHaiku::SciTEHaiku(Extension *ext) : SciTEBase(ext) {
 	ReadAbbrevPropFile();
 }
 
-void SciTEHaiku::Grep(const GUI::gui_string &args) {
+void SciTEHaiku::Grep(const std::vector<GUI::gui_string> &args) {
 	ProcessCommandLine(args, 0);
 }
 
@@ -739,7 +742,7 @@ void SciTEHaiku::CreateMenu() {
 	AddItem(edit, "Block Comment or Uncomment", IDM_BLOCK_COMMENT, "Control+Q");
 	AddItem(edit, "Box Comment", IDM_BOX_COMMENT, "Shift+Ctrl+B");
 	AddItem(edit, "Stream Comment", IDM_STREAM_COMMENT, "Shift+Ctrl+Q");
-	AddItem(edit, "Make Selection Uppercase", IDM_UPRCASE, "Shift+Ctrl+U");
+	AddItem(edit, "Make Selection Uppercase", IDM_UPRCASE, "Ctrl+Alt+U");
 	AddItem(edit, "Make Selection Lowercase", IDM_LWRCASE, "Ctrl+U");
 	AddItem(edit, "Reverse Selected Lines", IDM_LINEREVERSE);
 	BMenu *paragraph = AddSubMenu(edit, "Paragraph");
@@ -861,7 +864,7 @@ void SciTEHaiku::SetMenuItem(int, int, int itemID, const char *text, const char 
 	}
 }
 
-void SciTEHaiku::DestroyMenuItem(int, int itemID) {
+void SciTEHaiku::DestroyMenuItem(int, int itemID) noexcept {
 	MenuEntry *entry = FindEntry(itemID);
 	if (entry && entry->visible) {
 		entry->menu->RemoveItem(entry->item);
@@ -918,7 +921,9 @@ void SciTEHaiku::ShowContextMenu(SciView *view, BPoint screenWhere) {
 	GUI::ScintillaWindow &source = (view == viewEditor) ? wEditor : wOutput;
 	view->MakeFocus(true);
 	SetPaneFocus(view == viewEditor);
-	ContextMenu(source, GUI::Point(static_cast<int>(screenWhere.x), static_cast<int>(screenWhere.y)), wSciTE);
+	const BPoint local = view->ConvertFromScreen(screenWhere);
+	ContextMenu(source, GUI::Point(static_cast<int>(screenWhere.x), static_cast<int>(screenWhere.y)),
+		GUI::Point(static_cast<int>(local.x), static_cast<int>(local.y)), wSciTE);
 	menuSource = 0;
 }
 
@@ -997,7 +1002,10 @@ void SciTEHaiku::CreateUI() {
 	UIAvailable();
 }
 
-void SciTEHaiku::Start(const GUI::gui_string &args) {
+void SciTEHaiku::Start(const std::vector<GUI::gui_string> &args) {
+	if (props.GetInt("save.session") || props.GetInt("save.position") || props.GetInt("save.recent")) {
+		LoadSessionFile("");
+	}
 	ProcessCommandLine(args, 1);
 	CheckMenus();
 	SizeSubWindows();
@@ -1305,7 +1313,7 @@ bool SciTEHaiku::Key(BMessage *message) {
 		{"Ctrl+Shift+Space", IDM_SHOWCALLTIP}, {"Ctrl+i", IDM_COMPLETE},
 		{"Ctrl+Enter", IDM_COMPLETEWORD}, {"Ctrl+b", IDM_ABBREV}, {"Ctrl+Shift+R", IDM_INS_ABBREV},
 		{"Ctrl+Shift+B", IDM_BOX_COMMENT}, {"Ctrl+Shift+Q", IDM_STREAM_COMMENT},
-		{"Ctrl+Shift+U", IDM_UPRCASE}, {"Ctrl+u", IDM_LWRCASE},
+		{"Ctrl+Alt+U", IDM_UPRCASE}, {"Ctrl+u", IDM_LWRCASE},
 		{"Ctrl+f", IDM_FIND}, {"F3", IDM_FINDNEXT}, {"Shift+F3", IDM_FINDNEXTBACK},
 		{"Ctrl+F3", IDM_FINDNEXTSEL}, {"Ctrl+Shift+F3", IDM_FINDNEXTBACKSEL},
 		{"Ctrl+Shift+F", IDM_FINDINFILES}, {"Ctrl+h", IDM_REPLACE}, {"Ctrl+Alt+i", IDM_INCSEARCH},
@@ -1412,7 +1420,7 @@ void SciTEHaiku::TimerStart(int mask) {
 	}
 }
 
-void SciTEHaiku::TimerEnd(int mask) {
+void SciTEHaiku::TimerEnd(int mask) noexcept {
 	const int maskNew = timerMask & ~mask;
 	if (timerMask != maskNew) {
 		if (maskNew == 0)
@@ -1438,7 +1446,7 @@ void SciTEHaiku::PostOnMainThread(int cmd, Worker *pWorker) {
 
 // ---------------------------------------------------------------- Files
 
-bool SciTEHaiku::OpenDialog(const FilePath &directory, const char *) {
+bool SciTEHaiku::OpenDialog(const FilePath &directory, const GUI::gui_string &) {
 	// The panel sends B_REFS_RECEIVED to the window.
 	BEntry entry(directory.IsSet() ? directory.AsInternal() : ".");
 	entry_ref ref;
@@ -1613,13 +1621,29 @@ void SciTEHaiku::FindMessageBox(const std::string &msg, const std::string *findI
 	WindowMessageBox(wSciTE, text);
 }
 
+// The credits, shown by a Scintilla view as on the other platforms.
 void SciTEHaiku::AboutDialog() {
-	const GUI::gui_string text =
-		"SciTE 5.3.4 for Haiku\n\n"
-		"SciTE and Scintilla by Neil Hodgson (neilh@scintilla.org)\n"
-		"Scintilla for Haiku by Andrea Anzani and Kacper Kasper\n\n"
-		"https://www.scintilla.org";
-	WindowMessageBox(wSciTE, text, mbsOK);
+	BWindow *about = new BWindow(BRect(0, 0, 10, 10), "About SciTE", B_TITLED_WINDOW_LOOK,
+		B_MODAL_APP_WINDOW_FEEL, B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE);
+	BScintillaView *credits = new BScintillaView("credits", 0, true, true, B_PLAIN_BORDER);
+	credits->SetExplicitMinSize(BSize(520, 380));
+	BButton *ok = new BButton("ok", "OK", new BMessage(B_QUIT_REQUESTED));
+	BLayoutBuilder::Group<>(about, B_VERTICAL)
+		.SetInsets(B_USE_WINDOW_SPACING)
+		.Add(credits)
+		.AddGroup(B_HORIZONTAL)
+			.AddGlue()
+			.Add(ok)
+		.End();
+	about->SetDefaultButton(ok);
+
+	// Filled before Show(), while this thread still holds the new window.
+	GUI::ScintillaWindow text;
+	text.SetScintilla(static_cast<BView *>(credits));
+	SetAboutMessage(text, "SciTE");
+	text.SetReadOnly(true);
+	about->CenterIn(window->Frame());
+	about->Show();
 }
 
 void SciTEHaiku::QuitProgram() {
@@ -1691,7 +1715,7 @@ void SciTEHaiku::FindReplace(bool replace) {
 	ShowForm(dlgReplace, spec, formReplace);
 }
 
-void SciTEHaiku::DestroyFindReplace() {
+void SciTEHaiku::DestroyFindReplace() noexcept {
 	CloseForm(dlgFind);
 	CloseForm(dlgReplace);
 }
@@ -1715,7 +1739,7 @@ void SciTEHaiku::Filter() {
 		FilterAll(true);
 }
 
-bool SciTEHaiku::FilterShowing() {
+bool SciTEHaiku::FilterShowing() noexcept {
 	return dlgFilter.IsValid();
 }
 
@@ -2067,7 +2091,7 @@ void SciTEHaiku::Execute() {
 
 void SciTEHaiku::ContinueExecute(const char *data, ssize_t length) {
 	if (!(lastFlags & jobQuiet))
-		OutputAppendString(data, length);
+		OutputAppendString(std::string_view(data, length));
 	lastOutput.append(data, length);
 }
 
@@ -2128,7 +2152,7 @@ namespace {
 
 class SciTEApp : public BApplication {
 public:
-	SciTEApp(SciTEHaiku &scite_, const GUI::gui_string &args_) :
+	SciTEApp(SciTEHaiku &scite_, const std::vector<GUI::gui_string> &args_) :
 		BApplication(appSignature), scite(scite_), args(args_) {
 	}
 	void RefsReceived(BMessage *message) override {
@@ -2137,13 +2161,13 @@ public:
 		scite.Window()->PostMessage(&forward);
 	}
 	SciTEHaiku &scite;
-	GUI::gui_string args;
+	std::vector<GUI::gui_string> args;
 };
 
 // Runs the second phase of start up in the window thread.
 class Starter : public BMessageFilter {
 public:
-	Starter(SciTEHaiku &scite_, const GUI::gui_string &args_) :
+	Starter(SciTEHaiku &scite_, const std::vector<GUI::gui_string> &args_) :
 		BMessageFilter(msgInit), scite(scite_), args(args_) {
 	}
 	filter_result Filter(BMessage *, BHandler **) override {
@@ -2151,7 +2175,7 @@ public:
 		return B_SKIP_MESSAGE;
 	}
 	SciTEHaiku &scite;
-	GUI::gui_string args;
+	std::vector<GUI::gui_string> args;
 };
 
 }
@@ -2169,13 +2193,9 @@ int main(int argc, char *argv[]) {
 #endif
 #endif
 
-	// One string with the arguments separated by '\n'
-	GUI::gui_string args;
-	for (int arg = 1; arg < argc; arg++) {
-		if (arg > 1)
-			args += '\n';
-		args += argv[arg];
-	}
+	const std::vector<GUI::gui_string> args(argv + 1, argv + argc);
+	// Lexilla is the library installed next to the program.
+	Lexilla::SetDefaultDirectory(FilePath(ExecutablePath()).Directory().AsInternal());
 
 	// "Find in Files" runs the program again with -grep: no user interface,
 	// ProcessCommandLine exits after the search.

@@ -780,14 +780,21 @@
 */
 
 #ifdef _MSC_VER
-/* Uninteresting "possible loss of data" and "cast truncates constant value" warnings */
-#pragma warning(disable: 4244 4310)
+  /* Uninteresting "possible loss of data" and "cast truncates constant value" warnings */
+  #pragma warning(disable: 4244 4310)
 #endif
 
 #if defined(__clang__)
-#pragma clang diagnostic ignored "-Wconversion"
-#pragma clang diagnostic ignored "-Wcomma"
-#pragma clang diagnostic ignored "-Wstring-plus-int"
+  #pragma clang diagnostic ignored "-Wconversion"
+  #pragma clang diagnostic ignored "-Wcomma"
+  #pragma clang diagnostic ignored "-Wstring-plus-int"
+  #if !defined(__APPLE__)
+    #pragma clang diagnostic ignored "-Wcast-function-type-mismatch"
+  #endif
+#else
+  #if defined(__GNUC__)
+    #pragma GCC diagnostic ignored "-Wcast-function-type"
+  #endif
 #endif
 
 #endif
