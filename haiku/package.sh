@@ -53,9 +53,8 @@ urls {
 }
 provides {
 	scite = $version-$revision
-	cmd:SciTE = $version-$revision
 	cmd:scite = $version-$revision
-	app:SciTE = $version-$revision
+	app:scite = $version-$revision
 }
 requires {
 	haiku
