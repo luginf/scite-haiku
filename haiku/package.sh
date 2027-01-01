@@ -57,9 +57,9 @@ provides {
 	app:scite = $version-$revision
 }
 requires {
-	haiku
+	haiku >= r1~beta6
 	lib:libgcc_s
-	lib:libstdc++
+	lib:libstdc++ >= 6.0.34
 }
 INFO
 

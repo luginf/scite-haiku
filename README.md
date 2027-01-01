@@ -8,7 +8,7 @@ The icon is a vector redrawing of the SciTE ball (`haiku/icon.py`).
 ## Install
 
 Download the `.hpkg` of the [latest release](https://github.com/luginf/scite-haiku/releases/latest)
-(Haiku x86_64), open it and click Install, or:
+(Haiku x86_64, R1~beta6 or later), open it and click Install, or:
 
     pkgman install /path/to/scite-5.7.0-1-x86_64.hpkg
 
